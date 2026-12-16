@@ -27,8 +27,8 @@
 | Phase 1 | Foundation | `COMPLETED` | Monorepo, pnpm, Turborepo, shared types/schemas, DB (Drizzle + Postgres/PGlite), Storage, Auth, Project management, Fastify + Next.js + Worker built & tested |
 | Phase 2 | Import & Scanner | `COMPLETED` | Safe ZIP upload/extraction (traversal & bomb protection), GitHub import, file scanner, language/framework/dependency detection + 7 fixture projects |
 | Phase 3 | Compatibility Analyzer | `COMPLETED` | AST parsers (Babel JS/TS, Tree-sitter PHP, parse5 HTML, PostCSS, SQL), runtime/dependency compatibility, report, planner, and API routes |
-| Phase 4 | Deterministic Migration | `IN_PROGRESS` | Non-AI HTML/CSS/JS migration, static assets, routing, Workers generator, `wrangler.jsonc` |
-| Phase 5 | Backend Migration | `NOT_STARTED` | PHP AST compatibility rules & deterministic PHP-to-JS transforms, Node.js/Express/React/Vue/Laravel adapters, DB/session/FS analysis |
+| Phase 4 | Deterministic Migration | `COMPLETED` | Non-AI HTML/CSS/JS migration, static assets, routing, Workers generator, `wrangler.jsonc` validated via Wrangler dry-run |
+| Phase 5 | Backend Migration | `IN_PROGRESS` | PHP AST compatibility rules & deterministic PHP-to-JS transforms, Node.js/Express/React/Vue/Laravel adapters, DB/session/FS analysis |
 | Phase 6 | Optional AI Integration | `NOT_STARTED` | Optional AIProvider abstraction, OpenAI-compatible provider + mock provider, prompt security, patch validator, usage tracking, fallback |
 | Phase 7 | Validation & Export | `NOT_STARTED` | Isolated sandbox build, Wrangler validation, logs, unified source diffs, ZIP export, full Next.js dashboard & E2E test suite |
 
@@ -56,10 +56,10 @@
   - [x] Migration Planner (`MigrationPlan` with ordered tasks, conditional Workers bindings, deterministic vs optional AI classification)
   - [x] API & background queue analysis pipeline (`POST /api/projects/:id/analyze`, `GET /api/projects/:id/analysis`)
   - [x] Phase 3 unit & integration tests (`tests/integration/phase3-analyzer.test.ts` — 3/3 passed)
-- [ ] **Phase 4 — Deterministic Migration**
-  - [ ] Static HTML, CSS, Vanilla JS adapters & deterministic AST transformations
-  - [ ] `packages/target-workers` (`wrangler.jsonc`, `src/index.ts`, router, handlers, `public/`, `MIGRATION_REPORT.md`, `.dev.vars.example`)
-  - [ ] Phase 4 deterministic static converter tests
+- [x] **Phase 4 — Deterministic Migration**
+  - [x] Static HTML, CSS, Vanilla JS adapters & deterministic AST transformations (`parse5`, `PostCSS`, `Babel`)
+  - [x] `packages/target-workers` (`wrangler.jsonc`, `src/index.ts`, `src/lib/env.ts`, conditional `src/router/index.ts`, `public/`, `MIGRATION_REPORT.md`, `.dev.vars.example`)
+  - [x] Phase 4 deterministic static converter tests (`tests/integration/phase4-deterministic-static.test.ts` — 2/2 passed including real Wrangler dry-run)
 - [ ] **Phase 5 — Backend Migration**
   - [ ] PHP Native deterministic AST transformations (`$_GET`, `$_POST`, `$_SERVER`, `header()`, `json_encode()`, conditionals, loops, simple functions, embedded HTML)
   - [ ] Context-dependent PHP & DB/session/FS reporting (`PDO`, `mysqli`, `$_SESSION`, `move_uploaded_file`, filesystem)

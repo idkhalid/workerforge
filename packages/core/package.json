@@ -17,9 +17,11 @@
     "clean": "node -e \"import('node:fs').then(fs=>fs.rmSync('dist',{recursive:true,force:true}))\""
   },
   "dependencies": {
+    "@workerforge/adapters": "workspace:*",
     "@workerforge/config": "workspace:*",
     "@workerforge/parsers": "workspace:*",
     "@workerforge/shared": "workspace:*",
+    "@workerforge/target-workers": "workspace:*",
     "fflate": "^0.8.2"
   }
 }

@@ -338,6 +338,18 @@ importers:
         specifier: workspace:*
         version: link:../../packages/shared
 
+  packages/adapters:
+    dependencies:
+      '@workerforge/parsers':
+        specifier: workspace:*
+        version: link:../parsers
+      '@workerforge/shared':
+        specifier: workspace:*
+        version: link:../shared
+      '@workerforge/target-workers':
+        specifier: workspace:*
+        version: link:../target-workers
+
   packages/config:
     dependencies:
       zod:
@@ -346,6 +358,9 @@ importers:
 
   packages/core:
     dependencies:
+      '@workerforge/adapters':
+        specifier: workspace:*
+        version: link:../adapters
       '@workerforge/config':
         specifier: workspace:*
         version: link:../config
@@ -355,6 +370,9 @@ importers:
       '@workerforge/shared':
         specifier: workspace:*
         version: link:../shared
+      '@workerforge/target-workers':
+        specifier: workspace:*
+        version: link:../target-workers
       fflate:
         specifier: ^0.8.2
         version: 0.8.4
@@ -404,6 +422,12 @@ importers:
       zod:
         specifier: ^3.24.2
         version: 3.25.76
+
+  packages/target-workers:
+    dependencies:
+      '@workerforge/shared':
+        specifier: workspace:*
+        version: link:../shared
 
 packages:
 
