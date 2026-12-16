@@ -137,6 +137,15 @@ const SECRET_PATTERNS: Array<{ regex: RegExp; replacement: string }> = [
     regex: /^(\s*(?:export\s+)?[A-Z0-9_]*(?:SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|ACCESS_TOKEN|AUTH_TOKEN)[A-Z0-9_]*\s*=\s*)(['"]?)([^\r\n'"]{6,})\2/gm,
     replacement: "$1$2[REDACTED_SECRET]$2"
   },
+  // PHP PDO and mysqli positional database password arguments
+  {
+    regex: /(\bnew\s+\\?PDO\s*\(\s*[^,]+,\s*[^,]+,\s*)(['"])([^'"]+)\2/gi,
+    replacement: "$1$2[REDACTED_DB_PASSWORD]$2"
+  },
+  {
+    regex: /(\b(?:new\s+\\?mysqli|mysqli_connect)\s*\(\s*[^,]+,\s*[^,]+,\s*)(['"])([^'"]+)\2/gi,
+    replacement: "$1$2[REDACTED_DB_PASSWORD]$2"
+  },
   // PHP / JS hardcoded password or api_key literals
   {
     regex: /((?:password|passwd|api_key|apiKey|secret_key|secretKey|client_secret)\s*(?:=>|:|=)\s*)(['"])([^'"]{8,})\2/gi,

@@ -350,6 +350,18 @@ importers:
         specifier: workspace:*
         version: link:../target-workers
 
+  packages/ai:
+    dependencies:
+      '@workerforge/parsers':
+        specifier: workspace:*
+        version: link:../parsers
+      '@workerforge/shared':
+        specifier: workspace:*
+        version: link:../shared
+      zod:
+        specifier: ^3.24.2
+        version: 3.25.76
+
   packages/config:
     dependencies:
       zod:

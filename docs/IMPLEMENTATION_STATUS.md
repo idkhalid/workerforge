@@ -29,8 +29,8 @@
 | Phase 3 | Compatibility Analyzer | `COMPLETED` | AST parsers (Babel JS/TS, Tree-sitter PHP, parse5 HTML, PostCSS, SQL), runtime/dependency compatibility, report, planner, and API routes |
 | Phase 4 | Deterministic Migration | `COMPLETED` | Non-AI HTML/CSS/JS migration, static assets, routing, Workers generator, `wrangler.jsonc` validated via Wrangler dry-run |
 | Phase 5 | Backend Migration | `COMPLETED` | Tree-sitter PHP deterministic AST compiler, Node.js/Express Babel AST compilers, React/Vue/Laravel adapters, D1/R2/Session mappings tested with Wrangler |
-| Phase 6 | Optional AI Integration | `IN_PROGRESS` | Optional AIProvider abstraction, OpenAI-compatible provider + mock provider, prompt security, patch validator, usage tracking, fallback |
-| Phase 7 | Validation & Export | `NOT_STARTED` | Isolated sandbox build, Wrangler validation, logs, unified source diffs, ZIP export, full Next.js dashboard & E2E test suite |
+| Phase 6 | Optional AI Integration | `COMPLETED` | Optional AIProvider abstraction, OpenAI-compatible & mock providers, PDO/secret redaction, prompt-injection defense, Babel AST patch validator, bounded retries & fallback |
+| Phase 7 | Validation & Export | `IN_PROGRESS` | Isolated sandbox build, Wrangler validation, logs, unified source diffs, ZIP export, full Next.js dashboard & E2E test suite |
 
 ---
 
@@ -65,10 +65,10 @@
   - [x] Context-dependent PHP & DB/session/FS reporting (`PDO`, `mysqli`, `$_SESSION`, `move_uploaded_file`, filesystem) with `original-source/` preservation
   - [x] Basic Node.js (`http.createServer`), Express.js, React, Vue, and Laravel adapters
   - [x] Phase 5 unit & Wrangler runtime tests (`tests/integration/phase5-backend-migration.test.ts` — 4/4 passed)
-- [ ] **Phase 6 — Optional AI Integration**
-  - [ ] `packages/ai` decoupled from `packages/core` via `OptionalAIService` interface
-  - [ ] Configurable AI provider, prompt injection defense, secret redaction, structured JSON patch output, AST patch validator, bounded retries, token logging, graceful fallback
-  - [ ] Phase 6 mocked AI unit & fallback tests
+- [x] **Phase 6 — Optional AI Integration**
+  - [x] `packages/ai` strictly decoupled from `packages/core` via `OptionalAIService` interface
+  - [x] Configurable `OpenAICompatibleAIProvider` + `MockAIProvider`, prompt injection defense, secret redaction (including PDO/mysqli positional passwords), structured JSON patch output, Babel AST patch validator, bounded retries, token logging, graceful fallback
+  - [x] Phase 6 mocked AI unit, fallback, and Wrangler D1 execution tests (`tests/integration/phase6-optional-ai.test.ts` — 4/4 passed)
 - [ ] **Phase 7 — Validation, API, Worker, Dashboard & Export**
   - [ ] `infrastructure/sandbox` + `packages/core/validator` (`wrangler deploy --dry-run` + bundle/runtime validation)
   - [ ] `packages/core/exporter` (reproducible ZIP export)
