@@ -1,0 +1,33 @@
+{
+  "name": "@workerforge/api",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/cli.ts",
+    "start": "node dist/cli.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "clean": "node -e \"import('node:fs').then(fs=>fs.rmSync('dist',{recursive:true,force:true}))\""
+  },
+  "dependencies": {
+    "@fastify/cors": "^10.0.2",
+    "@fastify/multipart": "^9.0.2",
+    "@fastify/rate-limit": "^10.2.0",
+    "@workerforge/config": "workspace:*",
+    "@workerforge/database": "workspace:*",
+    "@workerforge/shared": "workspace:*",
+    "@workerforge/storage": "workspace:*",
+    "@workerforge/worker": "workspace:*",
+    "fastify": "^5.2.1",
+    "zod": "^3.24.2"
+  }
+}

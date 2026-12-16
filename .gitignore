@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+.next/
+.turbo/
+out/
+
+# Local runtime data (PGlite DB, local S3 object store, sandbox temp runs)
+.data/
+*.tsbuildinfo
+
+# Environment files
+.env
+.env.local
+.env.*.local
+.dev.vars
+
+# Wrangler
+.wrangler/
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,82 @@
+# WorkerForge — Implementation Status
+
+> Version: 0.2.0  
+> Architecture: Modular Monorepo (pnpm + Turborepo)  
+> Core Principle: Deterministic-First + Optional AI
+
+---
+
+## Environment Inspection Summary
+
+- **OS**: Windows (PowerShell 5.1)
+- **Node.js**: v22.23.3
+- **Package Manager**: pnpm v12.29.0
+- **PostgreSQL**: Drizzle ORM PostgreSQL schema (`pgTable`) configured with dual runtime driver:
+  - Production / External Daemon: `node-postgres` (`pg`) via `DATABASE_URL=postgresql://...`
+  - Zero-Daemon Local / Test: `@electric-sql/pglite` (real PostgreSQL engine in WASM) via `DATABASE_URL=pglite://...`
+- **Queue**: BullMQ (`bullmq` + `ioredis`) via `REDIS_URL` with local in-process async queue fallback when Redis daemon is offline (`QUEUE_DRIVER=bullmq|local|auto`).
+- **Object Storage**: S3-compatible storage (`@aws-sdk/client-s3`) with local content-addressed object storage fallback (`STORAGE_DRIVER=s3|local`) so ZIPs and large source files are never stored in PostgreSQL.
+- **Sandbox & Build Validation**: Docker container sandbox (`--network=none`, CPU/memory/PID limits) with clean-environment isolated process sandbox fallback running real `wrangler` v4 dry-run build and runtime validation when Docker Desktop daemon is offline.
+
+---
+
+## Phase Tracker
+
+| Phase | Name | Status | Notes |
+|---|---|---|---|
+| Phase 1 | Foundation | `COMPLETED` | Monorepo, pnpm, Turborepo, shared types/schemas, DB (Drizzle + Postgres/PGlite), Storage, Auth, Project management, Fastify + Next.js + Worker built & tested |
+| Phase 2 | Import & Scanner | `IN_PROGRESS` | Safe ZIP upload/extraction (traversal & bomb protection), GitHub import, file scanner, language/framework/dependency detection |
+| Phase 3 | Compatibility Analyzer | `NOT_STARTED` | AST parsers (Babel JS/TS, Tree-sitter PHP, parse5 HTML, PostCSS, SQL), runtime/dependency compatibility, report, planner |
+| Phase 4 | Deterministic Migration | `NOT_STARTED` | Non-AI HTML/CSS/JS migration, static assets, routing, Workers generator, `wrangler.jsonc` |
+| Phase 5 | Backend Migration | `NOT_STARTED` | PHP AST compatibility rules & deterministic PHP-to-JS transforms, Node.js/Express/React/Vue/Laravel adapters, DB/session/FS analysis |
+| Phase 6 | Optional AI Integration | `NOT_STARTED` | Optional AIProvider abstraction, OpenAI-compatible provider + mock provider, prompt security, patch validator, usage tracking, fallback |
+| Phase 7 | Validation & Export | `NOT_STARTED` | Isolated sandbox build, Wrangler validation, logs, unified source diffs, ZIP export, full Next.js dashboard & E2E test suite |
+
+---
+
+## Implementation Checklist
+
+- [x] **Phase 1 — Foundation**
+  - [x] Root `package.json`, `pnpm-workspace.yaml`, `turbo.json`, `tsconfig.base.json`, `.gitignore`, `.env.example`, `README.md`
+  - [x] `packages/config` & `packages/shared` (types, Zod schemas, path security, secret redaction, crypto, diff utils)
+  - [x] `infrastructure/database` (Drizzle ORM PostgreSQL schema for all 9 tables + `pg` / `pglite` connection & schema bootstrap)
+  - [x] `infrastructure/storage` (S3-compatible + local filesystem object storage drivers with expiration support)
+  - [x] `infrastructure/docker` (`docker-compose.yml` for Postgres, Redis, MinIO)
+  - [x] Authentication (password hashing with Node `scrypt`, signed session/Bearer tokens, project ownership guards)
+  - [x] Phase 1 unit & integration tests (`tests/integration/phase1-foundation.test.ts` — 5/5 passed)
+- [ ] **Phase 2 — Import & Scanner**
+  - [ ] Safe ZIP extraction (path traversal, symlink rejection, max file count, max uncompressed bytes, compression ratio bomb protection)
+  - [ ] GitHub repository import (HTTPS GitHub tarball/zip download & git clone support with URL allowlist validation)
+  - [ ] File scanner, language detector, dependency detector (`package.json`, `composer.json`, SQL schemas), framework detector
+  - [ ] Phase 2 unit & fixture tests
+- [ ] **Phase 3 — Compatibility Analyzer**
+  - [ ] `packages/parsers`: Babel JS/TS, Tree-sitter PHP, parse5 HTML, PostCSS CSS, SQL dialect/schema parser
+  - [ ] Runtime compatibility analyzer & Compatibility Report (`compatible`, `requires_migration`, `unsupported`)
+  - [ ] Migration Planner (`MigrationPlan` with ordered tasks, bindings, deterministic vs optional AI classification)
+  - [ ] Phase 3 unit tests
+- [ ] **Phase 4 — Deterministic Migration**
+  - [ ] Static HTML, CSS, Vanilla JS adapters & deterministic AST transformations
+  - [ ] `packages/target-workers` (`wrangler.jsonc`, `src/index.ts`, router, handlers, `public/`, `MIGRATION_REPORT.md`, `.dev.vars.example`)
+  - [ ] Phase 4 deterministic static converter tests
+- [ ] **Phase 5 — Backend Migration**
+  - [ ] PHP Native deterministic AST transformations (`$_GET`, `$_POST`, `$_SERVER`, `header()`, `json_encode()`, conditionals, loops, simple functions, embedded HTML)
+  - [ ] Context-dependent PHP & DB/session/FS reporting (`PDO`, `mysqli`, `$_SESSION`, `move_uploaded_file`, filesystem)
+  - [ ] Basic Node.js, Express.js, React, Vue, and Laravel adapters
+  - [ ] Phase 5 unit tests
+- [ ] **Phase 6 — Optional AI Integration**
+  - [ ] `packages/ai` decoupled from `packages/core` via `OptionalAIService` interface
+  - [ ] Configurable AI provider, prompt injection defense, secret redaction, structured JSON patch output, AST patch validator, bounded retries, token logging, graceful fallback
+  - [ ] Phase 6 mocked AI unit & fallback tests
+- [ ] **Phase 7 — Validation, API, Worker, Dashboard & Export**
+  - [ ] `infrastructure/sandbox` + `packages/core/validator` (`wrangler deploy --dry-run` + bundle/runtime validation)
+  - [ ] `packages/core/exporter` (reproducible ZIP export)
+  - [ ] `apps/worker` (BullMQ job processor + local queue adapter)
+  - [ ] `apps/api` (Fastify server implementing all required endpoints with Zod validation, auth, rate limiting, ownership checks)
+  - [ ] `apps/web` (Developer-focused Next.js App Router dashboard implementing all 11 views)
+  - [ ] Full deterministic & AI-assisted E2E tests across all 7 fixture projects including Wrangler execution
+
+---
+
+## Current Blockers
+
+- None. Local daemons (Docker Desktop, external Postgres 5432, external Redis 6379) are currently stopped on the host machine; dual-driver infrastructure (`pg` + `pglite`, `bullmq` + `local-queue`, `s3` + `local-object-storage`, `docker-sandbox` + `isolated-process-sandbox`) ensures 100% real execution locally while providing full production daemon support via `infrastructure/docker/docker-compose.yml`.

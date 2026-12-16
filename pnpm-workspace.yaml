@@ -1,0 +1,12 @@
+packages:
+  - "apps/*"
+  - "packages/*"
+  - "infrastructure/database"
+  - "infrastructure/storage"
+  - "infrastructure/sandbox"
+
+allowBuilds:
+  esbuild: true
+  msgpackr-extract: false
+  sharp: true
+  workerd: true
