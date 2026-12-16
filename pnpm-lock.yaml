@@ -215,6 +215,9 @@ importers:
       '@fastify/rate-limit':
         specifier: ^10.2.0
         version: 10.3.0
+      '@workerforge/ai':
+        specifier: workspace:*
+        version: link:../../packages/ai
       '@workerforge/config':
         specifier: workspace:*
         version: link:../../packages/config
@@ -326,6 +329,15 @@ importers:
         specifier: ^0.30.4
         version: 0.30.6(supports-color@10.2.2)
 
+  infrastructure/sandbox:
+    dependencies:
+      '@workerforge/config':
+        specifier: workspace:*
+        version: link:../../packages/config
+      '@workerforge/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+
   infrastructure/storage:
     dependencies:
       '@aws-sdk/client-s3':
@@ -379,6 +391,9 @@ importers:
       '@workerforge/parsers':
         specifier: workspace:*
         version: link:../parsers
+      '@workerforge/sandbox':
+        specifier: workspace:*
+        version: link:../../infrastructure/sandbox
       '@workerforge/shared':
         specifier: workspace:*
         version: link:../shared

@@ -20,6 +20,7 @@
     "@workerforge/adapters": "workspace:*",
     "@workerforge/config": "workspace:*",
     "@workerforge/parsers": "workspace:*",
+    "@workerforge/sandbox": "workspace:*",
     "@workerforge/shared": "workspace:*",
     "@workerforge/target-workers": "workspace:*",
     "fflate": "^0.8.2"

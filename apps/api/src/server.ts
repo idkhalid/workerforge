@@ -13,10 +13,12 @@ import {
   generateId,
   hashPassword,
   signAuthToken,
-  verifyPassword
+  verifyPassword,
+  type OptionalAIService
 } from "@workerforge/shared";
 import {
   aiProviderConfigs,
+  aiUsageLogs,
   artifacts,
   createDatabaseConnection,
   desc,
@@ -34,6 +36,11 @@ import {
   executeAnalyzeProjectJob,
   registerAnalysisRoutes
 } from "./analysis-routes.js";
+import {
+  executeRunMigrationJob,
+  executeValidateMigrationJob,
+  registerMigrationRoutes
+} from "./migration-routes.js";
 
 export interface BuildServerOptions {
   config?: AppConfig;
@@ -41,6 +48,7 @@ export interface BuildServerOptions {
   storage?: ObjectStorage;
   queue?: JobQueueService;
   githubFetchImpl?: typeof fetch;
+  aiServiceOverride?: OptionalAIService;
   logger?: boolean;
 }
 
@@ -76,6 +84,23 @@ export async function buildApiServer(
         storage,
         projectId: payload.projectId,
         analysisId: payload.analysisId
+      });
+    } else if (payload.type === "run_migration") {
+      await executeRunMigrationJob({
+        db,
+        storage,
+        config,
+        projectId: payload.projectId,
+        migrationId: payload.migrationId,
+        userId: payload.userId,
+        aiServiceOverride: options.aiServiceOverride
+      });
+    } else if (payload.type === "validate_migration") {
+      await executeValidateMigrationJob({
+        db,
+        storage,
+        config,
+        migrationId: payload.migrationId
       });
     }
   });
@@ -353,6 +378,14 @@ export async function buildApiServer(
     requireAuth
   });
 
+  // Migration Execution, Logs, Unified Diff, Validation & ZIP Export Routes (Phase 7)
+  registerMigrationRoutes(app, {
+    db,
+    storage,
+    queue,
+    requireAuth
+  });
+
   // Optional AI Settings Routes (Credentials encrypted at rest, never returned raw)
   app.get("/api/settings/ai/providers", { preHandler: requireAuth }, async () => {
     return {
@@ -471,6 +504,35 @@ export async function buildApiServer(
         )
       }
     };
+  });
+
+  app.get("/api/settings/ai/usage", { preHandler: requireAuth }, async (request) => {
+    const logs = await db
+      .select()
+      .from(aiUsageLogs)
+      .where(eq(aiUsageLogs.userId, request.authUser!.id))
+      .orderBy(desc(aiUsageLogs.createdAt))
+      .limit(50);
+
+    const totals = logs.reduce(
+      (acc, row) => {
+        acc.totalPromptTokens += row.promptTokens;
+        acc.totalCompletionTokens += row.completionTokens;
+        acc.totalTokens += row.totalTokens;
+        acc.requests += 1;
+        if (row.succeeded) acc.succeeded += 1;
+        return acc;
+      },
+      {
+        requests: 0,
+        succeeded: 0,
+        totalPromptTokens: 0,
+        totalCompletionTokens: 0,
+        totalTokens: 0
+      }
+    );
+
+    return { totals, logs };
   });
 
   const close = async (): Promise<void> => {
