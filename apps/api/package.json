@@ -23,6 +23,7 @@
     "@fastify/multipart": "^9.0.2",
     "@fastify/rate-limit": "^10.2.0",
     "@workerforge/config": "workspace:*",
+    "@workerforge/core": "workspace:*",
     "@workerforge/database": "workspace:*",
     "@workerforge/shared": "workspace:*",
     "@workerforge/storage": "workspace:*",

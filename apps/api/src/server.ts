@@ -29,12 +29,14 @@ import {
 import { createObjectStorage, type ObjectStorage } from "@workerforge/storage";
 import { createJobQueueService, type JobQueueService } from "@workerforge/worker";
 import { getOwnedProject, makeRequireAuth } from "./auth.js";
+import { registerImportRoutes } from "./import-routes.js";
 
 export interface BuildServerOptions {
   config?: AppConfig;
   dbConnection?: DatabaseConnection;
   storage?: ObjectStorage;
   queue?: JobQueueService;
+  githubFetchImpl?: typeof fetch;
   logger?: boolean;
 }
 
@@ -316,6 +318,15 @@ export async function buildApiServer(
 
     await db.delete(projects).where(eq(projects.id, id));
     return { deleted: true, projectId: id };
+  });
+
+  // Project Import & Scanner Routes (Phase 2)
+  registerImportRoutes(app, {
+    db,
+    storage,
+    config,
+    requireAuth,
+    githubFetchImpl: options.githubFetchImpl
   });
 
   // Optional AI Settings Routes (Credentials encrypted at rest, never returned raw)

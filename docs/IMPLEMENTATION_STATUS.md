@@ -25,8 +25,8 @@
 | Phase | Name | Status | Notes |
 |---|---|---|---|
 | Phase 1 | Foundation | `COMPLETED` | Monorepo, pnpm, Turborepo, shared types/schemas, DB (Drizzle + Postgres/PGlite), Storage, Auth, Project management, Fastify + Next.js + Worker built & tested |
-| Phase 2 | Import & Scanner | `IN_PROGRESS` | Safe ZIP upload/extraction (traversal & bomb protection), GitHub import, file scanner, language/framework/dependency detection |
-| Phase 3 | Compatibility Analyzer | `NOT_STARTED` | AST parsers (Babel JS/TS, Tree-sitter PHP, parse5 HTML, PostCSS, SQL), runtime/dependency compatibility, report, planner |
+| Phase 2 | Import & Scanner | `COMPLETED` | Safe ZIP upload/extraction (traversal & bomb protection), GitHub import, file scanner, language/framework/dependency detection + 7 fixture projects |
+| Phase 3 | Compatibility Analyzer | `IN_PROGRESS` | AST parsers (Babel JS/TS, Tree-sitter PHP, parse5 HTML, PostCSS, SQL), runtime/dependency compatibility, report, planner |
 | Phase 4 | Deterministic Migration | `NOT_STARTED` | Non-AI HTML/CSS/JS migration, static assets, routing, Workers generator, `wrangler.jsonc` |
 | Phase 5 | Backend Migration | `NOT_STARTED` | PHP AST compatibility rules & deterministic PHP-to-JS transforms, Node.js/Express/React/Vue/Laravel adapters, DB/session/FS analysis |
 | Phase 6 | Optional AI Integration | `NOT_STARTED` | Optional AIProvider abstraction, OpenAI-compatible provider + mock provider, prompt security, patch validator, usage tracking, fallback |
@@ -44,11 +44,12 @@
   - [x] `infrastructure/docker` (`docker-compose.yml` for Postgres, Redis, MinIO)
   - [x] Authentication (password hashing with Node `scrypt`, signed session/Bearer tokens, project ownership guards)
   - [x] Phase 1 unit & integration tests (`tests/integration/phase1-foundation.test.ts` — 5/5 passed)
-- [ ] **Phase 2 — Import & Scanner**
-  - [ ] Safe ZIP extraction (path traversal, symlink rejection, max file count, max uncompressed bytes, compression ratio bomb protection)
-  - [ ] GitHub repository import (HTTPS GitHub tarball/zip download & git clone support with URL allowlist validation)
-  - [ ] File scanner, language detector, dependency detector (`package.json`, `composer.json`, SQL schemas), framework detector
-  - [ ] Phase 2 unit & fixture tests
+- [x] **Phase 2 — Import & Scanner**
+  - [x] Safe ZIP extraction (path traversal, symlink rejection, max file count, max uncompressed bytes, compression ratio bomb protection)
+  - [x] GitHub repository import (HTTPS GitHub archive download with SSRF host allowlist & size streaming cap)
+  - [x] File scanner, language detector, dependency detector (`package.json`, `composer.json`), framework detector
+  - [x] All 7 test fixture projects created under `tests/fixtures/`
+  - [x] Phase 2 unit & integration tests (`tests/integration/phase2-scanner.test.ts` — 4/4 passed)
 - [ ] **Phase 3 — Compatibility Analyzer**
   - [ ] `packages/parsers`: Babel JS/TS, Tree-sitter PHP, parse5 HTML, PostCSS CSS, SQL dialect/schema parser
   - [ ] Runtime compatibility analyzer & Compatibility Report (`compatible`, `requires_migration`, `unsupported`)

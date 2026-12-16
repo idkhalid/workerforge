@@ -1,0 +1,9 @@
+{
+  "name": "unsupported-legacy-daemon",
+  "version": "1.0.0",
+  "main": "daemon.js",
+  "dependencies": {
+    "puppeteer": "^23.0.0",
+    "sqlite3": "^5.1.7"
+  }
+}

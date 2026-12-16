@@ -1,0 +1,17 @@
+:root {
+  --brand: #f6821f;
+  --bg: #0f172a;
+}
+
+body {
+  margin: 0;
+  font-family: system-ui, sans-serif;
+  background: var(--bg);
+  color: #f8fafc;
+}
+
+.hero {
+  padding: 3rem 2rem;
+  background-image: url("../assets/logo.svg");
+  background-repeat: no-repeat;
+}
