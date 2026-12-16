@@ -28,8 +28,8 @@
 | Phase 2 | Import & Scanner | `COMPLETED` | Safe ZIP upload/extraction (traversal & bomb protection), GitHub import, file scanner, language/framework/dependency detection + 7 fixture projects |
 | Phase 3 | Compatibility Analyzer | `COMPLETED` | AST parsers (Babel JS/TS, Tree-sitter PHP, parse5 HTML, PostCSS, SQL), runtime/dependency compatibility, report, planner, and API routes |
 | Phase 4 | Deterministic Migration | `COMPLETED` | Non-AI HTML/CSS/JS migration, static assets, routing, Workers generator, `wrangler.jsonc` validated via Wrangler dry-run |
-| Phase 5 | Backend Migration | `IN_PROGRESS` | PHP AST compatibility rules & deterministic PHP-to-JS transforms, Node.js/Express/React/Vue/Laravel adapters, DB/session/FS analysis |
-| Phase 6 | Optional AI Integration | `NOT_STARTED` | Optional AIProvider abstraction, OpenAI-compatible provider + mock provider, prompt security, patch validator, usage tracking, fallback |
+| Phase 5 | Backend Migration | `COMPLETED` | Tree-sitter PHP deterministic AST compiler, Node.js/Express Babel AST compilers, React/Vue/Laravel adapters, D1/R2/Session mappings tested with Wrangler |
+| Phase 6 | Optional AI Integration | `IN_PROGRESS` | Optional AIProvider abstraction, OpenAI-compatible provider + mock provider, prompt security, patch validator, usage tracking, fallback |
 | Phase 7 | Validation & Export | `NOT_STARTED` | Isolated sandbox build, Wrangler validation, logs, unified source diffs, ZIP export, full Next.js dashboard & E2E test suite |
 
 ---
@@ -60,11 +60,11 @@
   - [x] Static HTML, CSS, Vanilla JS adapters & deterministic AST transformations (`parse5`, `PostCSS`, `Babel`)
   - [x] `packages/target-workers` (`wrangler.jsonc`, `src/index.ts`, `src/lib/env.ts`, conditional `src/router/index.ts`, `public/`, `MIGRATION_REPORT.md`, `.dev.vars.example`)
   - [x] Phase 4 deterministic static converter tests (`tests/integration/phase4-deterministic-static.test.ts` — 2/2 passed including real Wrangler dry-run)
-- [ ] **Phase 5 — Backend Migration**
-  - [ ] PHP Native deterministic AST transformations (`$_GET`, `$_POST`, `$_SERVER`, `header()`, `json_encode()`, conditionals, loops, simple functions, embedded HTML)
-  - [ ] Context-dependent PHP & DB/session/FS reporting (`PDO`, `mysqli`, `$_SESSION`, `move_uploaded_file`, filesystem)
-  - [ ] Basic Node.js, Express.js, React, Vue, and Laravel adapters
-  - [ ] Phase 5 unit tests
+- [x] **Phase 5 — Backend Migration**
+  - [x] PHP Native deterministic Tree-sitter AST transformations (`$_GET`, `$_POST`, `$_SERVER`, `header()`, `json_encode()`, conditionals, loops, simple functions, embedded HTML)
+  - [x] Context-dependent PHP & DB/session/FS reporting (`PDO`, `mysqli`, `$_SESSION`, `move_uploaded_file`, filesystem) with `original-source/` preservation
+  - [x] Basic Node.js (`http.createServer`), Express.js, React, Vue, and Laravel adapters
+  - [x] Phase 5 unit & Wrangler runtime tests (`tests/integration/phase5-backend-migration.test.ts` — 4/4 passed)
 - [ ] **Phase 6 — Optional AI Integration**
   - [ ] `packages/ai` decoupled from `packages/core` via `OptionalAIService` interface
   - [ ] Configurable AI provider, prompt injection defense, secret redaction, structured JSON patch output, AST patch validator, bounded retries, token logging, graceful fallback
