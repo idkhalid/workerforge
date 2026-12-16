@@ -30,6 +30,10 @@ import { createObjectStorage, type ObjectStorage } from "@workerforge/storage";
 import { createJobQueueService, type JobQueueService } from "@workerforge/worker";
 import { getOwnedProject, makeRequireAuth } from "./auth.js";
 import { registerImportRoutes } from "./import-routes.js";
+import {
+  executeAnalyzeProjectJob,
+  registerAnalysisRoutes
+} from "./analysis-routes.js";
 
 export interface BuildServerOptions {
   config?: AppConfig;
@@ -62,6 +66,18 @@ export async function buildApiServer(
   const app = Fastify({
     logger: options.logger ?? false,
     bodyLimit: config.MAX_UPLOAD_BYTES
+  });
+
+  // Register background worker dispatcher for queued jobs
+  queue.registerHandler(async (payload) => {
+    if (payload.type === "analyze_project") {
+      await executeAnalyzeProjectJob({
+        db,
+        storage,
+        projectId: payload.projectId,
+        analysisId: payload.analysisId
+      });
+    }
   });
 
   await app.register(cors, {
@@ -327,6 +343,14 @@ export async function buildApiServer(
     config,
     requireAuth,
     githubFetchImpl: options.githubFetchImpl
+  });
+
+  // Compatibility Analyzer & Planner Routes (Phase 3)
+  registerAnalysisRoutes(app, {
+    db,
+    storage,
+    queue,
+    requireAuth
   });
 
   // Optional AI Settings Routes (Credentials encrypted at rest, never returned raw)

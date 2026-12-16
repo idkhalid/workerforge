@@ -26,8 +26,8 @@
 |---|---|---|---|
 | Phase 1 | Foundation | `COMPLETED` | Monorepo, pnpm, Turborepo, shared types/schemas, DB (Drizzle + Postgres/PGlite), Storage, Auth, Project management, Fastify + Next.js + Worker built & tested |
 | Phase 2 | Import & Scanner | `COMPLETED` | Safe ZIP upload/extraction (traversal & bomb protection), GitHub import, file scanner, language/framework/dependency detection + 7 fixture projects |
-| Phase 3 | Compatibility Analyzer | `IN_PROGRESS` | AST parsers (Babel JS/TS, Tree-sitter PHP, parse5 HTML, PostCSS, SQL), runtime/dependency compatibility, report, planner |
-| Phase 4 | Deterministic Migration | `NOT_STARTED` | Non-AI HTML/CSS/JS migration, static assets, routing, Workers generator, `wrangler.jsonc` |
+| Phase 3 | Compatibility Analyzer | `COMPLETED` | AST parsers (Babel JS/TS, Tree-sitter PHP, parse5 HTML, PostCSS, SQL), runtime/dependency compatibility, report, planner, and API routes |
+| Phase 4 | Deterministic Migration | `IN_PROGRESS` | Non-AI HTML/CSS/JS migration, static assets, routing, Workers generator, `wrangler.jsonc` |
 | Phase 5 | Backend Migration | `NOT_STARTED` | PHP AST compatibility rules & deterministic PHP-to-JS transforms, Node.js/Express/React/Vue/Laravel adapters, DB/session/FS analysis |
 | Phase 6 | Optional AI Integration | `NOT_STARTED` | Optional AIProvider abstraction, OpenAI-compatible provider + mock provider, prompt security, patch validator, usage tracking, fallback |
 | Phase 7 | Validation & Export | `NOT_STARTED` | Isolated sandbox build, Wrangler validation, logs, unified source diffs, ZIP export, full Next.js dashboard & E2E test suite |
@@ -50,11 +50,12 @@
   - [x] File scanner, language detector, dependency detector (`package.json`, `composer.json`), framework detector
   - [x] All 7 test fixture projects created under `tests/fixtures/`
   - [x] Phase 2 unit & integration tests (`tests/integration/phase2-scanner.test.ts` — 4/4 passed)
-- [ ] **Phase 3 — Compatibility Analyzer**
-  - [ ] `packages/parsers`: Babel JS/TS, Tree-sitter PHP, parse5 HTML, PostCSS CSS, SQL dialect/schema parser
-  - [ ] Runtime compatibility analyzer & Compatibility Report (`compatible`, `requires_migration`, `unsupported`)
-  - [ ] Migration Planner (`MigrationPlan` with ordered tasks, bindings, deterministic vs optional AI classification)
-  - [ ] Phase 3 unit tests
+- [x] **Phase 3 — Compatibility Analyzer**
+  - [x] `packages/parsers`: Babel JS/TS, Tree-sitter PHP (`web-tree-sitter` + `tree-sitter-php.wasm`), `parse5` HTML, PostCSS CSS, SQL dialect/schema parser
+  - [x] Runtime compatibility analyzer & Compatibility Report (`compatible`, `requires_migration`, `unsupported`) with zero invented percentages
+  - [x] Migration Planner (`MigrationPlan` with ordered tasks, conditional Workers bindings, deterministic vs optional AI classification)
+  - [x] API & background queue analysis pipeline (`POST /api/projects/:id/analyze`, `GET /api/projects/:id/analysis`)
+  - [x] Phase 3 unit & integration tests (`tests/integration/phase3-analyzer.test.ts` — 3/3 passed)
 - [ ] **Phase 4 — Deterministic Migration**
   - [ ] Static HTML, CSS, Vanilla JS adapters & deterministic AST transformations
   - [ ] `packages/target-workers` (`wrangler.jsonc`, `src/index.ts`, router, handlers, `public/`, `MIGRATION_REPORT.md`, `.dev.vars.example`)
