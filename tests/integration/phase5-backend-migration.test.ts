@@ -279,6 +279,11 @@ describe("Phase 5 — Deterministic Backend Migration (PHP Native, Node.js, Expr
     expect(dbOut.files.get("wrangler.jsonc")?.content).toContain(
       "<REPLACE_WITH_D1_DATABASE_ID>"
     );
+    const dbReadme = dbOut.files.get("README.md")?.content ?? "";
+    expect(dbReadme).toContain("npx wrangler login");
+    expect(dbReadme).toContain("npx wrangler d1 create php-catalog-db-db");
+    expect(dbReadme).toContain("wrangler d1 migrations apply php-catalog-db-db --remote");
+    expect(dbReadme).not.toContain("wrangler r2 bucket create");
 
     // 2. php-session
     const phpSess = await scanDirectory({
@@ -298,6 +303,9 @@ describe("Phase 5 — Deterministic Backend Migration (PHP Native, Node.js, Expr
     expect(sessOut.files.get("src/handlers/upload.ts")?.requiresManualReview).toBe(true);
     expect(sessOut.files.has("original-source/login.php")).toBe(true);
     expect(sessOut.files.get("wrangler.jsonc")?.content).toContain("r2_buckets");
+    const sessReadme = sessOut.files.get("README.md")?.content ?? "";
+    expect(sessReadme).toContain("npx wrangler r2 bucket create php-session-app-storage");
+    expect(sessReadme).toContain("npx wrangler kv namespace create SESSION_KV");
 
     // 3. unsupported-features
     const unsup = await scanDirectory({

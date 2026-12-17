@@ -83,6 +83,12 @@ describe("Phase 4 — Deterministic Non-AI Static & Vanilla JS Migration", () =>
     const wranglerConfig = output.files.get("wrangler.jsonc")!.content;
     expect(wranglerConfig).toContain('"not_found_handling": "404-page"');
     expect(wranglerConfig).not.toContain("d1_databases");
+
+    const readme = output.files.get("README.md")!.content;
+    expect(readme).toContain("npx wrangler login");
+    expect(readme).toContain("CLOUDFLARE_API_TOKEN");
+    expect(readme).not.toContain("wrangler d1 create");
+    expect(readme).not.toContain("wrangler r2 bucket create");
     expect(output.diffs.length).toBeGreaterThanOrEqual(8);
 
     const tempDir = await writeGeneratedProjectToTemp(output.files);

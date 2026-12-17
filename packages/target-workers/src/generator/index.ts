@@ -164,12 +164,21 @@ export function assembleWorkersProject(params: {
   }
 
   // 7. README.md & MIGRATION_REPORT.md
+  const manualPatchesCount = [...files.values()].filter(
+    (p) => p.requiresManualReview && p.targetFile !== "wrangler.jsonc"
+  ).length;
+  const totalManualActions = plan.manualActionItems.length + manualPatchesCount;
+
   files.set("README.md", {
     targetFile: "README.md",
     operation: "create",
     content: generateTargetReadmeMarkdown({
       projectName: project.projectName,
-      bindings: plan.bindings
+      bindings: plan.bindings,
+      primaryFramework: analysis.primaryFramework,
+      hasD1Migrations,
+      hasPublicConfigJs: files.has("public/config.js"),
+      manualActionCount: totalManualActions
     }),
     appliedBy: "generator",
     ruleIds: ["workers:readme"],

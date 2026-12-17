@@ -363,45 +363,232 @@ export function generateMigrationReportMarkdown(params: {
 export function generateTargetReadmeMarkdown(params: {
   projectName: string;
   bindings: RequiredWorkersBindings;
+  primaryFramework?: string;
+  hasD1Migrations?: boolean;
+  hasPublicConfigJs?: boolean;
+  manualActionCount?: number;
 }): string {
-  const slug = toWorkerSlug(params.projectName);
-  const lines = [
-    `# ${params.projectName} (Cloudflare Workers)`,
+  const {
+    projectName,
+    bindings,
+    primaryFramework,
+    hasD1Migrations = false,
+    hasPublicConfigJs = false,
+    manualActionCount = 0
+  } = params;
+  const slug = toWorkerSlug(projectName);
+
+  const secretKeys = bindings.envVars.filter((k) =>
+    /(?:SECRET|PASSWORD|KEY|TOKEN|URL)/i.test(k)
+  );
+  const plainVarKeys = bindings.envVars.filter((k) => !secretKeys.includes(k));
+
+  const requiredServices: string[] = [];
+  if (bindings.staticAssets) requiredServices.push("Workers Static Assets");
+  if (bindings.nodejsCompat) requiredServices.push("`nodejs_compat`");
+  if (bindings.d1Databases.length > 0) requiredServices.push("Cloudflare D1");
+  if (bindings.r2Buckets.length > 0) requiredServices.push("Cloudflare R2");
+  if (bindings.kvNamespaces.length > 0) requiredServices.push("Workers KV");
+  if (bindings.hyperdriveConfigs.length > 0) requiredServices.push("Cloudflare Hyperdrive");
+
+  let stepNum = 1;
+  const lines: string[] = [
+    `# ${projectName} (Cloudflare Workers)`,
     ``,
-    `Migrated to Cloudflare Workers using **WorkerForge v0.2.0**.`,
-    ``,
-    `## Local Development`,
+    `Migrated to Cloudflare Workers using **WorkerForge v0.2.0**${
+      primaryFramework ? ` (source framework: \`${primaryFramework}\`)` : ""
+    }.`,
+    ``
+  ];
+
+  if (requiredServices.length > 0) {
+    lines.push(
+      `**Detected Cloudflare Services / Flags:** ${requiredServices.join(", ")}`,
+      ``
+    );
+  }
+
+  // Step 1: Install dependencies
+  lines.push(
+    `## ${stepNum++}. Install Dependencies`,
     ``,
     `\`\`\`bash`,
     `npm install`,
-    `npx wrangler dev`,
+    `\`\`\``,
+    ``
+  );
+
+  // Step 2: Authenticate Wrangler (OAuth or API Token)
+  lines.push(
+    `## ${stepNum++}. Authenticate with Cloudflare (Wrangler)`,
+    ``,
+    `Option A — Interactive browser login (recommended for local machines):`,
+    ``,
+    `\`\`\`bash`,
+    `npx wrangler login`,
+    `npx wrangler whoami`,
     `\`\`\``,
     ``,
-    `## Deployment`,
+    `Option B — Using a Cloudflare API Token (CI/CD or headless terminals):`,
+    ``,
+    `\`\`\`bash`,
+    `# Linux / macOS`,
+    `export CLOUDFLARE_API_TOKEN="your-api-token"`,
+    ``,
+    `# Windows PowerShell`,
+    `$env:CLOUDFLARE_API_TOKEN="your-api-token"`,
+    ``,
+    `npx wrangler whoami`,
+    `\`\`\``,
+    ``
+  );
+
+  // Conditional Step: D1 Database
+  if (bindings.d1Databases.length > 0) {
+    lines.push(`## ${stepNum++}. Provision Cloudflare D1 Database`, ``);
+    for (const d1 of bindings.d1Databases) {
+      lines.push(
+        `1. Create the D1 database:`,
+        ``,
+        `\`\`\`bash`,
+        `npx wrangler d1 create ${d1.databaseName}`,
+        `\`\`\``,
+        ``,
+        `2. Copy the returned \`database_id\` and replace \`<REPLACE_WITH_D1_DATABASE_ID>\` inside \`wrangler.jsonc\` (binding: \`${d1.binding}\`).`
+      );
+      if (hasD1Migrations) {
+        lines.push(
+          `3. Apply the generated SQL schema migrations:`,
+          ``,
+          `\`\`\`bash`,
+          `# Local development database`,
+          `npx wrangler d1 migrations apply ${d1.databaseName} --local`,
+          ``,
+          `# Remote production database`,
+          `npx wrangler d1 migrations apply ${d1.databaseName} --remote`,
+          `\`\`\``
+        );
+      }
+      lines.push(``);
+    }
+  }
+
+  // Conditional Step: Hyperdrive
+  if (bindings.hyperdriveConfigs.length > 0) {
+    lines.push(`## ${stepNum++}. Configure Cloudflare Hyperdrive`, ``);
+    for (const hd of bindings.hyperdriveConfigs) {
+      lines.push(
+        `1. Create a Hyperdrive config pointing to your PostgreSQL/MySQL database (pass credentials via environment variable, never hardcode them):`,
+        ``,
+        `\`\`\`bash`,
+        `npx wrangler hyperdrive create ${slug}-hyperdrive --connection-string="$HYPERDRIVE_CONNECTION_STRING"`,
+        `\`\`\``,
+        ``,
+        `2. Replace \`<REPLACE_WITH_HYPERDRIVE_CONFIG_ID>\` in \`wrangler.jsonc\` (binding: \`${hd.binding}\`) with the returned Hyperdrive ID.`,
+        ``
+      );
+    }
+  }
+
+  // Conditional Step: R2 Object Storage
+  if (bindings.r2Buckets.length > 0) {
+    lines.push(`## ${stepNum++}. Provision Cloudflare R2 Bucket`, ``);
+    lines.push(
+      `Make sure R2 is enabled on your Cloudflare account, then create the required bucket(s):`,
+      ``,
+      `\`\`\`bash`,
+      ...bindings.r2Buckets.map(
+        (r2) => `npx wrangler r2 bucket create ${r2.bucketName}`
+      ),
+      `\`\`\``,
+      ``
+    );
+  }
+
+  // Conditional Step: KV Namespace
+  if (bindings.kvNamespaces.length > 0) {
+    lines.push(`## ${stepNum++}. Provision Cloudflare Workers KV Namespace`, ``);
+    for (const kv of bindings.kvNamespaces) {
+      lines.push(
+        `1. Create the KV namespace:`,
+        ``,
+        `\`\`\`bash`,
+        `npx wrangler kv namespace create ${kv.binding}`,
+        `\`\`\``,
+        ``,
+        `2. Replace \`<REPLACE_WITH_KV_NAMESPACE_ID>\` in \`wrangler.jsonc\` (binding: \`${kv.binding}\`) with the returned namespace ID.`,
+        ``
+      );
+    }
+  }
+
+  // Conditional Step: Environment Variables & Secrets
+  if (bindings.envVars.length > 0) {
+    lines.push(`## ${stepNum++}. Configure Environment Variables & Secrets`, ``);
+    lines.push(
+      `For **local development**, copy \`.dev.vars.example\` to \`.dev.vars\` and fill in local values (never commit \`.dev.vars\`):`,
+      ``,
+      `\`\`\`bash`,
+      `cp .dev.vars.example .dev.vars`,
+      `\`\`\``,
+      ``
+    );
+    if (plainVarKeys.length > 0) {
+      lines.push(
+        `For **production non-secret variables**, set values under \`"vars"\` in \`wrangler.jsonc\`: ${plainVarKeys
+          .map((k) => `\`${k}\``)
+          .join(", ")}.`,
+        ``
+      );
+    }
+    if (secretKeys.length > 0) {
+      lines.push(
+        `For **production secrets**, upload each secret securely via Wrangler interactive prompt:`,
+        ``,
+        `\`\`\`bash`,
+        ...secretKeys.map((k) => `npx wrangler secret put ${k}`),
+        `\`\`\``,
+        ``
+      );
+    }
+  }
+
+  // Conditional Step: public/config.js notice (e.g. PHP sites reading SITE_URL from config.js)
+  if (hasPublicConfigJs) {
+    lines.push(
+      `## ${stepNum++}. Review Static Site Configuration (\`public/config.js\`)`,
+      ``,
+      `Update \`SITE_URL\` or client settings inside \`public/config.js\` to match your target Workers or custom domain before deploying.`,
+      ``
+    );
+  }
+
+  // Step: Local Development
+  lines.push(
+    `## ${stepNum++}. Test Locally`,
+    ``,
+    `\`\`\`bash`,
+    `npx wrangler dev`,
+    `\`\`\``,
+    ``
+  );
+
+  // Step: Deploy to Cloudflare Workers
+  lines.push(
+    `## ${stepNum++}. Validate & Deploy to Cloudflare Workers`,
     ``,
     `\`\`\`bash`,
     `npx wrangler deploy --dry-run`,
     `npx wrangler deploy`,
     `\`\`\``
-  ];
+  );
 
-  if (params.bindings.d1Databases.length > 0) {
+  if (manualActionCount > 0) {
     lines.push(
       ``,
-      `## Cloudflare D1 Database Setup`,
+      `## Post-Migration Checklist`,
       ``,
-      `1. Create your D1 database: \`npx wrangler d1 create ${slug}-db\``,
-      `2. Replace \`<REPLACE_WITH_D1_DATABASE_ID>\` in \`wrangler.jsonc\` with the returned ID.`,
-      `3. Apply SQL migrations locally: \`npx wrangler d1 migrations apply ${slug}-db --local\``
-    );
-  }
-
-  if (params.bindings.r2Buckets.length > 0) {
-    lines.push(
-      ``,
-      `## Cloudflare R2 Bucket Setup`,
-      ``,
-      `Create the configured bucket before deploying: \`npx wrangler r2 bucket create ${slug}-storage\``
+      `> **Note:** WorkerForge flagged **${manualActionCount}** item(s) requiring review before production cutover. See \`MIGRATION_REPORT.md\` for exact file paths and guidance.`
     );
   }
 
