@@ -50,6 +50,7 @@ export interface PhpConstructUsage {
     | "sqlite"
     | "session"
     | "file_upload"
+    | "readonly_file"
     | "filesystem"
     | "header"
     | "json_encode"
@@ -88,8 +89,13 @@ const SUPERGLOBALS = new Set([
   "$_ENV"
 ]);
 
-const FILESYSTEM_FUNCTIONS = new Set([
+const READONLY_FILE_FUNCTIONS = new Set([
   "file_get_contents",
+  "file_exists",
+  "is_file"
+]);
+
+const FILESYSTEM_FUNCTIONS = new Set([
   "file_put_contents",
   "fopen",
   "fwrite",
@@ -327,6 +333,13 @@ export async function analyzePhpSource(
           analysis.nonDeterministicReasons.push(
             `move_uploaded_file() at line ${line} writes to local disk; migrate to Cloudflare R2`
           );
+        } else if (READONLY_FILE_FUNCTIONS.has(fnName)) {
+          analysis.constructs.push({
+            kind: "readonly_file",
+            identifier: fnName,
+            line,
+            column
+          });
         } else if (FILESYSTEM_FUNCTIONS.has(fnName)) {
           analysis.constructs.push({
             kind: "filesystem",

@@ -17,7 +17,8 @@ import {
   generateTargetReadmeMarkdown,
   generateTargetTsconfigJson,
   generateWorkerEntrypointSource,
-  type RegisteredRouteHandler
+  type RegisteredRouteHandler,
+  type UrlRewriteRule
 } from "../templates/index.js";
 
 export interface AssembledWorkersProject {
@@ -31,6 +32,7 @@ export function assembleWorkersProject(params: {
   plan: MigrationPlan;
   adapterResult: TransformationResult;
   routeHandlers?: RegisteredRouteHandler[];
+  urlRewrites?: UrlRewriteRule[];
   delegatedEntrypointImport?: string;
 }): AssembledWorkersProject {
   const {
@@ -39,6 +41,7 @@ export function assembleWorkersProject(params: {
     plan,
     adapterResult,
     routeHandlers = [],
+    urlRewrites = [],
     delegatedEntrypointImport
   } = params;
 
@@ -59,12 +62,14 @@ export function assembleWorkersProject(params: {
   });
 
   // 2. Router (only generated when routeHandlers are present and not using a single delegated entrypoint)
-  const hasRouter = routeHandlers.length > 0 && !delegatedEntrypointImport;
+  const hasRouter =
+    (routeHandlers.length > 0 || urlRewrites.length > 0) &&
+    !delegatedEntrypointImport;
   if (hasRouter) {
     files.set("src/router/index.ts", {
       targetFile: "src/router/index.ts",
       operation: "create",
-      content: generateRouterSource(routeHandlers),
+      content: generateRouterSource(routeHandlers, urlRewrites),
       appliedBy: "generator",
       ruleIds: ["workers:router"],
       notes: [],

@@ -144,17 +144,37 @@ export async function createMigrationPlan(
     project.primaryFramework === "react" ||
     project.primaryFramework === "vue";
 
+  const isPhpProject =
+    project.primaryFramework === "php-native" ||
+    project.primaryFramework === "laravel";
+
   for (const file of project.files) {
     const fileIssues = analysis.issues.filter((i) => i.filePath === file.relativePath);
     const hasUnsupported = fileIssues.some((i) => i.classification === "unsupported");
+    const lowerRel = file.relativePath.toLowerCase();
+    const baseName = lowerRel.split("/").pop() ?? "";
+    const isManifestOrDotfile =
+      lowerRel === "package.json" ||
+      lowerRel === "package-lock.json" ||
+      lowerRel === "pnpm-lock.yaml" ||
+      lowerRel === "composer.json" ||
+      lowerRel === "composer.lock" ||
+      lowerRel === "tsconfig.json" ||
+      lowerRel === "artisan" ||
+      baseName === ".htaccess" ||
+      baseName.startsWith(".env");
 
-    // Static assets (HTML, CSS, images, fonts, client JS in static/vanilla-js/SPA)
+    // Static assets (HTML, CSS, images, fonts, client JS in static/vanilla-js/SPA/PHP projects)
     if (
-      hasStaticExtension(file.relativePath) ||
-      (isClientProject &&
-        (file.language === "javascript" || file.language === "typescript") &&
-        !file.relativePath.endsWith(".config.js") &&
-        !file.relativePath.endsWith(".config.ts"))
+      !isManifestOrDotfile &&
+      file.language !== "php" &&
+      file.language !== "sql" &&
+      (hasStaticExtension(file.relativePath) ||
+        isPhpProject ||
+        (isClientProject &&
+          (file.language === "javascript" || file.language === "typescript") &&
+          !file.relativePath.endsWith(".config.js") &&
+          !file.relativePath.endsWith(".config.ts")))
     ) {
       bindings.staticAssets = true;
       const needsRewrite =

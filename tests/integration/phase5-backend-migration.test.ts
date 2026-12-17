@@ -344,4 +344,128 @@ describe("Phase 5 — Deterministic Backend Migration (PHP Native, Node.js, Expr
       '"not_found_handling": "single-page-application"'
     );
   });
+
+  it("deterministically compiles PHP projects using file_get_contents(__DIR__ . '/config.js'), preg_match, parse_url, filter_var, <?= ?> short tags, and .htaccess RewriteRules", async () => {
+    const project = scanExtractedFiles({
+      projectId: "p5_php_config_site",
+      projectName: "PHP Config Portal",
+      rawFiles: [
+        {
+          relativePath: "config.js",
+          data: Buffer.from(`const CONFIG = { SITE_URL: "https://portal.example.com/" };\n`)
+        },
+        {
+          relativePath: ".htaccess",
+          data: Buffer.from(
+            `RewriteEngine On\nRewriteRule ^robots\\.txt$ seo.php?page=robots [L,QSA]\nRewriteRule ^sitemap\\.xml$ seo.php?page=sitemap [L,QSA]\n`
+          )
+        },
+        {
+          relativePath: "index.php",
+          data: Buffer.from(
+            `<?php\n` +
+              `$config = file_get_contents(__DIR__ . '/config.js');\n` +
+              `if ($config === false || !preg_match("~SITE_URL\\\\s*:\\\\s*['\\"]([^'\\"]+)['\\"]~", $config, $matches)) {\n` +
+              `  http_response_code(500);\n` +
+              `  exit('Unable to read SITE_URL');\n` +
+              `}\n` +
+              `$siteUrl = rtrim($matches[1], '/');\n` +
+              `$urlParts = parse_url($siteUrl);\n` +
+              `if (filter_var($siteUrl, FILTER_VALIDATE_URL) === false || !isset($urlParts['scheme'], $urlParts['host']) || !in_array(strtolower($urlParts['scheme']), ['http', 'https'], true)) {\n` +
+              `  http_response_code(500);\n` +
+              `  exit('Invalid SITE_URL');\n` +
+              `}\n` +
+              `$siteUrlHtml = htmlspecialchars($siteUrl, ENT_QUOTES, 'UTF-8');\n` +
+              `$opts = JSON_UNESCAPED_SLASHES | JSON_HEX_TAG;\n` +
+              `?><!DOCTYPE html><html><head><link rel="canonical" href="<?= $siteUrlHtml ?>/"><script type="application/ld+json">{"url":<?= json_encode($siteUrl . '/', $opts) ?>}</script><script src="config.js?v=<?= rand(1, 9) ?>"></script></head><body><h1>Portal Ready</h1></body></html>`
+          )
+        },
+        {
+          relativePath: "seo.php",
+          data: Buffer.from(
+            `<?php\n` +
+              `$config = file_get_contents(__DIR__ . '/config.js');\n` +
+              `preg_match("~SITE_URL\\\\s*:\\\\s*['\\"]([^'\\"]+)['\\"]~", $config, $matches);\n` +
+              `$siteUrl = rtrim($matches[1], '/');\n` +
+              `$page = $_GET['page'] ?? '';\n` +
+              `if ($page === 'robots') {\n` +
+              `  header('Content-Type: text/plain; charset=utf-8');\n` +
+              `  echo "User-agent: *\\nSitemap: {$siteUrl}/sitemap.xml\\n";\n` +
+              `  exit;\n` +
+              `}\n` +
+              `if ($page === 'sitemap') {\n` +
+              `  header('Content-Type: application/xml; charset=utf-8');\n` +
+              `  echo "<urlset><loc>{$siteUrl}/</loc></urlset>";\n` +
+              `  exit;\n` +
+              `}\n` +
+              `http_response_code(404);\n` +
+              `echo "Not found";`
+          )
+        }
+      ],
+      config: { mode: "deterministic" }
+    });
+
+    const analysis = await analyzeProject(project);
+    expect(analysis.issueCounts.unsupported).toBe(0);
+    const plan = await createMigrationPlan(project, analysis);
+    const output = await executeMigrationTransformation({ project, analysis, plan });
+
+    expect(output.files.get("src/handlers/index.ts")?.requiresManualReview).toBe(false);
+    expect(output.files.get("src/handlers/seo.ts")?.requiresManualReview).toBe(false);
+    expect(output.files.has("public/config.js")).toBe(true);
+
+    const { tempDir, worker } = await buildAndLoadWorkerBundle(output.files);
+    const mockAssetsEnv = {
+      ASSETS: {
+        async fetch(req: Request) {
+          const u = new URL(req.url);
+          if (u.pathname === "/config.js") {
+            return new Response(output.files.get("public/config.js")!.content, {
+              status: 200,
+              headers: { "Content-Type": "application/javascript" }
+            });
+          }
+          return new Response("Not Found", { status: 404 });
+        }
+      }
+    };
+
+    try {
+      const homeRes = await worker.fetch(
+        new Request("https://portal.example.com/"),
+        mockAssetsEnv,
+        dummyCtx
+      );
+      expect(homeRes.status).toBe(200);
+      const html = await homeRes.text();
+      expect(html).toContain('<link rel="canonical" href="https://portal.example.com/">');
+      expect(html).toContain('{"url":"https://portal.example.com/"}');
+      expect(html).toMatch(/config\.js\?v=[1-9]/);
+
+      const robotsRes = await worker.fetch(
+        new Request("https://portal.example.com/robots.txt"),
+        mockAssetsEnv,
+        dummyCtx
+      );
+      expect(robotsRes.status).toBe(200);
+      expect(robotsRes.headers.get("Content-Type")).toContain("text/plain");
+      expect(await robotsRes.text()).toContain(
+        "Sitemap: https://portal.example.com/sitemap.xml"
+      );
+
+      const sitemapRes = await worker.fetch(
+        new Request("https://portal.example.com/sitemap.xml"),
+        mockAssetsEnv,
+        dummyCtx
+      );
+      expect(sitemapRes.status).toBe(200);
+      expect(sitemapRes.headers.get("Content-Type")).toContain("application/xml");
+      expect(await sitemapRes.text()).toContain(
+        "<loc>https://portal.example.com/</loc>"
+      );
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
 });

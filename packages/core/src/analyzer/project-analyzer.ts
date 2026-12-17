@@ -120,7 +120,9 @@ export async function analyzeProject(project: ProjectContext): Promise<AnalysisR
     project.primaryFramework === "static" ||
     project.primaryFramework === "vanilla-js" ||
     project.primaryFramework === "react" ||
-    project.primaryFramework === "vue";
+    project.primaryFramework === "vue" ||
+    project.primaryFramework === "php-native" ||
+    project.primaryFramework === "laravel";
 
   const detectedMysqlFiles: string[] = [];
   const detectedPostgresFiles: string[] = [];
@@ -599,6 +601,22 @@ export async function analyzeProject(project: ProjectContext): Promise<AnalysisR
             deterministicMigrationAvailable: false,
             aiMigrationAvailable: true
           });
+        } else if (c.kind === "readonly_file") {
+          issues.push({
+            id: nextIssueId(),
+            filePath: file.relativePath,
+            line: c.line,
+            column: c.column,
+            detectedFeature: `PHP read-only file/URL read (${c.identifier})`,
+            classification: "requires_migration",
+            severity: "info",
+            category: "runtime",
+            explanation: `Read-only ${c.identifier}() calls can be mapped to Workers Static Assets (env.ASSETS.fetch), bundled text assets, or Web Standard fetch().`,
+            suggestedSolution:
+              "Resolve local paths via Workers Static Assets / bundled read-only VFS and HTTP URLs via fetch().",
+            deterministicMigrationAvailable: phpAst.deterministicConvertible,
+            aiMigrationAvailable: true
+          });
         } else if (c.kind === "filesystem") {
           fsLocations.push({
             filePath: file.relativePath,
@@ -709,6 +727,24 @@ export async function analyzeProject(project: ProjectContext): Promise<AnalysisR
         deterministicMigrationAvailable: true,
         aiMigrationAvailable: true
       });
+    } else if (file.relativePath.toLowerCase().endsWith(".htaccess")) {
+      const hasRewriteRules = /^\s*RewriteRule\s+/im.test(file.content);
+      if (hasRewriteRules) {
+        issues.push({
+          id: nextIssueId(),
+          filePath: file.relativePath,
+          detectedFeature: "Apache .htaccess mod_rewrite RewriteRule",
+          classification: "requires_migration",
+          severity: "info",
+          category: "routing",
+          explanation:
+            "Apache .htaccess files are not read natively by Cloudflare Workers; RewriteRule directives must be compiled into the Worker request router.",
+          suggestedSolution:
+            "Deterministically convert RewriteRule patterns into Worker URL rewrite rules inside src/router/index.ts.",
+          deterministicMigrationAvailable: true,
+          aiMigrationAvailable: true
+        });
+      }
     }
   }
 

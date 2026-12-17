@@ -19,7 +19,8 @@ import {
 } from "@workerforge/shared";
 import {
   assembleWorkersProject,
-  type RegisteredRouteHandler
+  type RegisteredRouteHandler,
+  type UrlRewriteRule
 } from "@workerforge/target-workers";
 import { phpFileToRoutePath } from "../analyzer/index.js";
 
@@ -36,6 +37,7 @@ export interface AdapterWithRouteMetadata {
     patches: FileTransformationPatch[]
   ): {
     routeHandlers?: RegisteredRouteHandler[];
+    urlRewrites?: UrlRewriteRule[];
     delegatedEntrypointImport?: string;
   };
 }
@@ -322,11 +324,13 @@ export async function executeMigrationTransformation(params: {
   const finalPatches = [...patchMap.values()];
   const metaProvider = adapter as unknown as AdapterWithRouteMetadata;
   let routeHandlers: RegisteredRouteHandler[] = [];
+  let urlRewrites: UrlRewriteRule[] = [];
   let delegatedEntrypointImport: string | undefined;
 
   if (typeof metaProvider.getRouteMetadata === "function") {
     const meta = metaProvider.getRouteMetadata(project, plan, finalPatches);
     routeHandlers = meta.routeHandlers ?? [];
+    urlRewrites = meta.urlRewrites ?? [];
     delegatedEntrypointImport = meta.delegatedEntrypointImport;
   } else {
     // Default route inference for PHP handler patches if any exist
@@ -377,6 +381,7 @@ export async function executeMigrationTransformation(params: {
     plan,
     adapterResult: preAssemblyResult,
     routeHandlers,
+    urlRewrites,
     delegatedEntrypointImport
   });
 

@@ -243,6 +243,7 @@ export function shouldCopyAsPublicAsset(
   file: ScannedFile
 ): boolean {
   const lower = file.relativePath.toLowerCase();
+  const baseName = lower.split("/").pop() ?? "";
   if (
     lower === "package.json" ||
     lower === "package-lock.json" ||
@@ -250,6 +251,9 @@ export function shouldCopyAsPublicAsset(
     lower === "composer.json" ||
     lower === "composer.lock" ||
     lower === "tsconfig.json" ||
+    lower === "artisan" ||
+    baseName === ".htaccess" ||
+    baseName.startsWith(".env") ||
     lower.endsWith(".sql") ||
     lower.endsWith(".php")
   ) {
@@ -258,7 +262,8 @@ export function shouldCopyAsPublicAsset(
 
   if (
     project.primaryFramework === "static" ||
-    project.primaryFramework === "vanilla-js"
+    project.primaryFramework === "vanilla-js" ||
+    project.primaryFramework === "php-native"
   ) {
     return true;
   }
@@ -274,9 +279,14 @@ export function shouldCopyAsPublicAsset(
     lower.endsWith(".jpeg") ||
     lower.endsWith(".gif") ||
     lower.endsWith(".webp") ||
+    lower.endsWith(".avif") ||
     lower.endsWith(".ico") ||
     lower.endsWith(".woff") ||
-    lower.endsWith(".woff2")
+    lower.endsWith(".woff2") ||
+    lower.endsWith(".ttf") ||
+    lower.endsWith(".otf") ||
+    lower.endsWith(".mp4") ||
+    lower.endsWith(".webm")
   ) {
     return true;
   }

@@ -15,7 +15,19 @@ export interface RegisteredRouteHandler {
   }>;
 }
 
-export function generateRouterSource(handlers: RegisteredRouteHandler[]): string {
+export interface UrlRewriteRule {
+  patternSource: string; // Regex matching pathname without leading slash, e.g. "^robots\\.txt$"
+  caseInsensitive: boolean;
+  targetPath: string; // e.g. "/seo.php"
+  targetQuery: string; // e.g. "page=robots"
+  appendQueryString: boolean; // QSA flag
+  redirectStatus?: number; // If [R=301] or [R=302]
+}
+
+export function generateRouterSource(
+  handlers: RegisteredRouteHandler[],
+  rewrites: UrlRewriteRule[] = []
+): string {
   const imports = handlers.map(
     (h) => `import { handle as ${h.importIdentifier} } from "${h.importPath}";`
   );
@@ -36,8 +48,36 @@ export function generateRouterSource(handlers: RegisteredRouteHandler[]): string
     `  handler: RouteHandlerFn;`,
     `}`,
     ``,
-    `const ROUTES: RouteEntry[] = [`
+    `interface CompiledRewriteRule {`,
+    `  regex: RegExp;`,
+    `  targetPath: string;`,
+    `  targetQuery: string;`,
+    `  appendQueryString: boolean;`,
+    `  redirectStatus?: number;`,
+    `}`,
+    ``,
+    `const REWRITE_RULES: CompiledRewriteRule[] = [`
   ];
+
+  for (const rw of rewrites) {
+    lines.push(
+      `  {`,
+      `    regex: new RegExp(${JSON.stringify(rw.patternSource)}, ${JSON.stringify(
+        rw.caseInsensitive ? "i" : ""
+      )}),`,
+      `    targetPath: ${JSON.stringify(rw.targetPath)},`,
+      `    targetQuery: ${JSON.stringify(rw.targetQuery)},`,
+      `    appendQueryString: ${rw.appendQueryString},`,
+      ...(rw.redirectStatus ? [`    redirectStatus: ${rw.redirectStatus},`] : []),
+      `  },`
+    );
+  }
+
+  lines.push(
+    `];`,
+    ``,
+    `const ROUTES: RouteEntry[] = [`
+  );
 
   for (const h of handlers) {
     for (const r of h.routes) {
@@ -72,8 +112,38 @@ export function generateRouterSource(handlers: RegisteredRouteHandler[]): string
     `  env: Env,`,
     `  ctx: ExecutionContext`,
     `): Promise<Response | null> {`,
-    `  const url = new URL(request.url);`,
-    `  const method = request.method.toUpperCase();`,
+    `  let activeRequest = request;`,
+    `  let url = new URL(activeRequest.url);`,
+    `  const relativePath = url.pathname.replace(/^\\/+/, "");`,
+    ``,
+    `  for (const rule of REWRITE_RULES) {`,
+    `    const m = rule.regex.exec(relativePath);`,
+    `    if (m) {`,
+    `      let destPath = rule.targetPath.replace(/\\$(\\d+)/g, (_all, idx) => m[Number(idx)] ?? "");`,
+    `      if (!destPath.startsWith("/") && !/^https?:\\/\\//i.test(destPath)) {`,
+    `        destPath = "/" + destPath;`,
+    `      }`,
+    `      const destUrl = new URL(destPath, url.origin);`,
+    `      if (rule.targetQuery) {`,
+    `        const substitutedQuery = rule.targetQuery.replace(/\\$(\\d+)/g, (_all, idx) => encodeURIComponent(m[Number(idx)] ?? ""));`,
+    `        const extraParams = new URLSearchParams(substitutedQuery);`,
+    `        extraParams.forEach((v, k) => destUrl.searchParams.set(k, v));`,
+    `      }`,
+    `      if (rule.appendQueryString) {`,
+    `        url.searchParams.forEach((v, k) => {`,
+    `          if (!destUrl.searchParams.has(k)) destUrl.searchParams.set(k, v);`,
+    `        });`,
+    `      }`,
+    `      if (rule.redirectStatus) {`,
+    `        return Response.redirect(destUrl.toString(), rule.redirectStatus);`,
+    `      }`,
+    `      activeRequest = new Request(destUrl.toString(), activeRequest);`,
+    `      url = destUrl;`,
+    `      break;`,
+    `    }`,
+    `  }`,
+    ``,
+    `  const method = activeRequest.method.toUpperCase();`,
     `  const normalizedPath = url.pathname.length > 1 && url.pathname.endsWith("/")`,
     `    ? url.pathname.slice(0, -1)`,
     `    : url.pathname;`,
@@ -81,7 +151,7 @@ export function generateRouterSource(handlers: RegisteredRouteHandler[]): string
     `  for (const entry of ROUTES) {`,
     `    const methodMatches = entry.method === "ANY" || entry.method === method;`,
     `    if (methodMatches && matchRoutePath(entry.path, normalizedPath)) {`,
-    `      return await entry.handler(request, env, ctx);`,
+    `      return await entry.handler(activeRequest, env, ctx);`,
     `    }`,
     `  }`,
     `  return null;`,

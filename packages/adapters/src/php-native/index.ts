@@ -15,7 +15,10 @@ import type {
   TransformationResult,
   ValidationResult
 } from "@workerforge/shared";
-import type { RegisteredRouteHandler } from "@workerforge/target-workers";
+import type {
+  RegisteredRouteHandler,
+  UrlRewriteRule
+} from "@workerforge/target-workers";
 import {
   shouldCopyAsPublicAsset,
   transformStaticAssetFile,
@@ -46,13 +49,153 @@ function cleanPhpVarName(raw: string): string {
 
 class UnsupportedPhpAstConstructError extends Error {
   constructor(nodeType: string, line: number, snippet: string) {
-    super(`Unsupported PHP AST construct '${nodeType}' at line ${line}: ${snippet.slice(0, 60)}`);
+    super(
+      `Unsupported PHP AST construct '${nodeType}' at line ${line}: ${snippet.slice(0, 60)}`
+    );
     this.name = "UnsupportedPhpAstConstructError";
   }
 }
 
 interface PhpCompileScope {
   declaredVars: Set<string>;
+  hoistedVars: Set<string>;
+}
+
+const PHP_BUILTIN_CONSTANTS: Record<string, string> = {
+  true: "true",
+  false: "false",
+  null: "null",
+  ENT_NOQUOTES: "0",
+  ENT_COMPAT: "2",
+  ENT_QUOTES: "3",
+  ENT_IGNORE: "4",
+  ENT_SUBSTITUTE: "8",
+  ENT_HTML401: "0",
+  ENT_XML1: "16",
+  ENT_XHTML: "32",
+  ENT_HTML5: "48",
+  FILTER_VALIDATE_INT: "257",
+  FILTER_VALIDATE_BOOLEAN: "258",
+  FILTER_VALIDATE_FLOAT: "259",
+  FILTER_VALIDATE_URL: "273",
+  FILTER_VALIDATE_EMAIL: "274",
+  FILTER_VALIDATE_IP: "275",
+  JSON_HEX_TAG: "1",
+  JSON_HEX_AMP: "2",
+  JSON_HEX_APOS: "4",
+  JSON_HEX_QUOT: "8",
+  JSON_FORCE_OBJECT: "16",
+  JSON_NUMERIC_CHECK: "32",
+  JSON_UNESCAPED_SLASHES: "64",
+  JSON_PRETTY_PRINT: "128",
+  JSON_UNESCAPED_UNICODE: "256",
+  PHP_URL_SCHEME: "0",
+  PHP_URL_HOST: "1",
+  PHP_URL_PORT: "2",
+  PHP_URL_USER: "3",
+  PHP_URL_PASS: "4",
+  PHP_URL_PATH: "5",
+  PHP_URL_QUERY: "6",
+  PHP_URL_FRAGMENT: "7",
+  PHP_EOL: JSON.stringify("\n")
+};
+
+function decodePhpDoubleQuotedEscape(seq: string): string {
+  switch (seq) {
+    case "\\n":
+      return "\n";
+    case "\\r":
+      return "\r";
+    case "\\t":
+      return "\t";
+    case "\\v":
+      return "\v";
+    case "\\f":
+      return "\f";
+    case '\\"':
+      return '"';
+    case "\\$":
+      return "$";
+    case "\\\\":
+      return "\\";
+    default:
+      return seq;
+  }
+}
+
+function escapeForJsTemplateLiteral(raw: string): string {
+  return raw
+    .replace(/\\/g, "\\\\")
+    .replace(/`/g, "\\`")
+    .replace(/\$\{/g, "\\${");
+}
+
+function computePhpDirConstant(sourcePath: string): string {
+  const normalized = sourcePath.replace(/^public\//, "");
+  const dir = path.posix.dirname(normalized);
+  if (dir === "." || dir === "") return "";
+  return `/${dir.replace(/^\/+|\/+$/g, "")}`;
+}
+
+/**
+ * Parses Apache .htaccess RewriteRule directives into Workers router UrlRewriteRule entries.
+ */
+export function parseHtaccessRewrites(htaccessContent: string): UrlRewriteRule[] {
+  const rules: UrlRewriteRule[] = [];
+  for (const rawLine of htaccessContent.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const match = /^RewriteRule\s+(\S+)\s+(\S+)(?:\s+\[([^\]]+)\])?/i.exec(line);
+    if (!match) continue;
+
+    const patternSource = match[1]!;
+    const targetRaw = match[2]!;
+    const flagsRaw = match[3] ?? "";
+
+    // Ignore passthrough "-" rules
+    if (targetRaw === "-") continue;
+
+    // Validate regex compiles safely in JS
+    try {
+      new RegExp(patternSource);
+    } catch {
+      continue;
+    }
+
+    const flags = flagsRaw
+      .split(",")
+      .map((f) => f.trim().toUpperCase())
+      .filter(Boolean);
+
+    const caseInsensitive = flags.includes("NC");
+    const appendQueryString = flags.includes("QSA");
+    let redirectStatus: number | undefined;
+    for (const f of flags) {
+      if (f === "R") redirectStatus = 302;
+      else if (f.startsWith("R=")) {
+        const code = Number(f.slice(2));
+        if (code >= 300 && code < 400) redirectStatus = code;
+      }
+    }
+
+    const qIdx = targetRaw.indexOf("?");
+    const rawTargetPath = qIdx >= 0 ? targetRaw.slice(0, qIdx) : targetRaw;
+    const targetQuery = qIdx >= 0 ? targetRaw.slice(qIdx + 1) : "";
+    const targetPath =
+      rawTargetPath.startsWith("/") || /^https?:\/\//i.test(rawTargetPath)
+        ? rawTargetPath
+        : `/${rawTargetPath}`;
+
+    rules.push({
+      patternSource,
+      caseInsensitive,
+      targetPath,
+      targetQuery,
+      appendQueryString,
+      redirectStatus
+    });
+  }
+  return rules;
 }
 
 /**
@@ -68,47 +211,71 @@ export async function compilePhpAstToWorkersTs(params: {
   const tree = await parsePhpSyntaxTree(params.sourceCode);
   const root = tree.rootNode;
   if (root.hasError) {
-    throw new UnsupportedPhpAstConstructError("syntax_error", 1, "Tree-sitter reported parse error");
+    throw new UnsupportedPhpAstConstructError(
+      "syntax_error",
+      1,
+      "Tree-sitter reported parse error"
+    );
   }
+
+  const phpDirConst = computePhpDirConstant(params.sourcePath);
+  const phpFileConst = `/${params.sourcePath.replace(/^public\//, "")}`;
 
   const helperFunctions: string[] = [];
   const mainLines: string[] = [];
-  const mainScope: PhpCompileScope = { declaredVars: new Set() };
+  const mainScope: PhpCompileScope = {
+    declaredVars: new Set(),
+    hoistedVars: new Set()
+  };
+
+  // Track short echo mode `<?= ... ?>` across sequential siblings in Tree-sitter PHP AST
+  let inShortEcho = false;
 
   function compileStringNode(node: PhpSyntaxNode, scope: PhpCompileScope): string {
     if (node.type === "string") {
-      // Single-quoted PHP string: strip outer quotes and unescape \' and \\
-      const inner = node.text.slice(1, -1).replace(/\\'/g, "'").replace(/\\\\/g, "\\");
+      const inner = node.text
+        .slice(1, -1)
+        .replace(/\\'/g, "'")
+        .replace(/\\\\/g, "\\");
       return JSON.stringify(inner);
     }
+
     if (node.type === "encapsed_string") {
       const hasInterpolation = node.namedChildren.some(
         (c) => c.type !== "string_content" && c.type !== "escape_sequence"
       );
+
       if (!hasInterpolation) {
-        const rawInner = node.text.slice(1, -1)
-          .replace(/\\n/g, "\n")
-          .replace(/\\r/g, "\r")
-          .replace(/\\t/g, "\t")
-          .replace(/\\"/g, '"')
-          .replace(/\\\$/g, "$")
-          .replace(/\\\\/g, "\\");
-        return JSON.stringify(rawInner);
+        let decoded = "";
+        if (node.namedChildren.length === 0) {
+          decoded = "";
+        } else {
+          for (const child of node.namedChildren) {
+            if (child.type === "escape_sequence") {
+              decoded += decodePhpDoubleQuotedEscape(child.text);
+            } else {
+              decoded += child.text;
+            }
+          }
+        }
+        return JSON.stringify(decoded);
       }
+
       const parts: string[] = [];
       for (const child of node.namedChildren) {
-        if (child.type === "string_content" || child.type === "escape_sequence") {
-          const escaped = child.text
-            .replace(/\\/g, "\\\\")
-            .replace(/`/g, "\\`")
-            .replace(/\$\{/g, "\\${");
-          parts.push(escaped);
+        if (child.type === "escape_sequence") {
+          parts.push(
+            escapeForJsTemplateLiteral(decodePhpDoubleQuotedEscape(child.text))
+          );
+        } else if (child.type === "string_content") {
+          parts.push(escapeForJsTemplateLiteral(child.text));
         } else {
-          parts.push(`\${String(${compileExpr(child, scope)})}`);
+          parts.push(`\${String(${compileExpr(child, scope)} ?? "")}`);
         }
       }
       return `\`${parts.join("")}\``;
     }
+
     return JSON.stringify(node.text);
   }
 
@@ -136,11 +303,15 @@ export async function compilePhpAstToWorkersTs(params: {
       case "encapsed_string":
         return compileStringNode(node, scope);
 
-      case "name":
-        if (node.text.toLowerCase() === "true") return "true";
-        if (node.text.toLowerCase() === "false") return "false";
-        if (node.text.toLowerCase() === "null") return "null";
+      case "name": {
+        if (node.text === "__DIR__") return JSON.stringify(phpDirConst);
+        if (node.text === "__FILE__") return JSON.stringify(phpFileConst);
+        const exactConst = PHP_BUILTIN_CONSTANTS[node.text];
+        if (exactConst !== undefined) return exactConst;
+        const lowerConst = PHP_BUILTIN_CONSTANTS[node.text.toLowerCase()];
+        if (lowerConst !== undefined) return lowerConst;
         return node.text;
+      }
 
       case "variable_name": {
         if (node.text === "$_GET") return "Object.fromEntries(queryParams.entries())";
@@ -156,7 +327,11 @@ export async function compilePhpAstToWorkersTs(params: {
         const target = node.namedChildren[0];
         const index = node.namedChildren[1];
         if (!target || !index) {
-          throw new UnsupportedPhpAstConstructError("subscript_expression", line, node.text);
+          throw new UnsupportedPhpAstConstructError(
+            "subscript_expression",
+            line,
+            node.text
+          );
         }
         const compiledIdx = compileExpr(index, scope);
         if (target.type === "variable_name") {
@@ -170,19 +345,26 @@ export async function compilePhpAstToWorkersTs(params: {
             return `(serverMeta[String(${compiledIdx})] ?? "")`;
           }
           if (target.text.startsWith("$_")) {
-            throw new UnsupportedPhpAstConstructError("superglobal_subscript", line, node.text);
+            throw new UnsupportedPhpAstConstructError(
+              "superglobal_subscript",
+              line,
+              node.text
+            );
           }
         }
-        return `${compileExpr(target, scope)}[${compiledIdx}]`;
+        return `(${compileExpr(target, scope)})?.[${compiledIdx}]`;
       }
 
       case "binary_expression": {
         const leftNode = node.childForFieldName("left") ?? node.namedChildren[0];
         const rightNode = node.childForFieldName("right") ?? node.namedChildren[1];
         if (!leftNode || !rightNode) {
-          throw new UnsupportedPhpAstConstructError("binary_expression", line, node.text);
+          throw new UnsupportedPhpAstConstructError(
+            "binary_expression",
+            line,
+            node.text
+          );
         }
-        // Extract operator token between leftNode and rightNode
         const opRaw = params.sourceCode
           .slice(leftNode.endIndex, rightNode.startIndex)
           .trim();
@@ -200,7 +382,11 @@ export async function compilePhpAstToWorkersTs(params: {
       case "unary_op_expression": {
         const operand = node.namedChildren[0];
         if (!operand) {
-          throw new UnsupportedPhpAstConstructError("unary_op_expression", line, node.text);
+          throw new UnsupportedPhpAstConstructError(
+            "unary_op_expression",
+            line,
+            node.text
+          );
         }
         const op = params.sourceCode.slice(node.startIndex, operand.startIndex).trim();
         return `(${op}${compileExpr(operand, scope)})`;
@@ -211,11 +397,14 @@ export async function compilePhpAstToWorkersTs(params: {
         const bodyNode = node.childForFieldName("body") ?? node.namedChildren[1];
         const altNode = node.childForFieldName("alternative") ?? node.namedChildren[2];
         if (!condNode || !altNode) {
-          throw new UnsupportedPhpAstConstructError("conditional_expression", line, node.text);
+          throw new UnsupportedPhpAstConstructError(
+            "conditional_expression",
+            line,
+            node.text
+          );
         }
         const cond = compileExpr(condNode, scope);
         if (!bodyNode) {
-          // PHP shorthand $a ?: $b
           return `(${cond} ? ${cond} : ${compileExpr(altNode, scope)})`;
         }
         return `(${cond} ? ${compileExpr(bodyNode, scope)} : ${compileExpr(altNode, scope)})`;
@@ -225,13 +414,18 @@ export async function compilePhpAstToWorkersTs(params: {
         const leftNode = node.childForFieldName("left") ?? node.namedChildren[0];
         const rightNode = node.childForFieldName("right") ?? node.namedChildren[1];
         if (!leftNode || !rightNode) {
-          throw new UnsupportedPhpAstConstructError("assignment_expression", line, node.text);
+          throw new UnsupportedPhpAstConstructError(
+            "assignment_expression",
+            line,
+            node.text
+          );
         }
         const rhs = compileExpr(rightNode, scope);
         if (leftNode.type === "variable_name") {
           const varName = cleanPhpVarName(leftNode.text);
           if (!scope.declaredVars.has(varName)) {
             scope.declaredVars.add(varName);
+            scope.hoistedVars.add(varName);
           }
           return `(${varName} = ${rhs})`;
         }
@@ -242,9 +436,15 @@ export async function compilePhpAstToWorkersTs(params: {
         const leftNode = node.childForFieldName("left") ?? node.namedChildren[0];
         const rightNode = node.childForFieldName("right") ?? node.namedChildren[1];
         if (!leftNode || !rightNode) {
-          throw new UnsupportedPhpAstConstructError("augmented_assignment", line, node.text);
+          throw new UnsupportedPhpAstConstructError(
+            "augmented_assignment",
+            line,
+            node.text
+          );
         }
-        const opRaw = params.sourceCode.slice(leftNode.endIndex, rightNode.startIndex).trim();
+        const opRaw = params.sourceCode
+          .slice(leftNode.endIndex, rightNode.startIndex)
+          .trim();
         const lhs = compileExpr(leftNode, scope);
         const rhs = compileExpr(rightNode, scope);
         if (opRaw === ".=") {
@@ -254,7 +454,9 @@ export async function compilePhpAstToWorkersTs(params: {
       }
 
       case "update_expression": {
-        return node.text.replace(/\$([A-Za-z0-9_]+)/g, (_m, v: string) => cleanPhpVarName(v));
+        return node.text.replace(/\$([A-Za-z0-9_]+)/g, (_m, v: string) =>
+          cleanPhpVarName(v)
+        );
       }
 
       case "array_creation_expression": {
@@ -307,9 +509,8 @@ export async function compilePhpAstToWorkersTs(params: {
         const argsNode = node.childForFieldName("arguments") ?? node.namedChildren[1];
         const fnName = fnNode?.text ?? "";
         const lowerFn = fnName.toLowerCase();
-        const compiledArgs = (argsNode?.namedChildren ?? []).map((a) =>
-          compileExpr(a, scope)
-        );
+        const rawArgs = argsNode?.namedChildren ?? [];
+        const compiledArgs = rawArgs.map((a) => compileExpr(a, scope));
 
         switch (lowerFn) {
           case "isset": {
@@ -322,8 +523,33 @@ export async function compilePhpAstToWorkersTs(params: {
             const expr = compiledArgs[0] ?? "undefined";
             return `(!${expr} || ${expr} === "0" || (Array.isArray(${expr}) && ${expr}.length === 0))`;
           }
+          case "file_get_contents":
+            return `(await phpFileGetContents(String(${compiledArgs[0] ?? '""'}), env, request.url))`;
+          case "file_exists":
+          case "is_file":
+            return `((await phpFileGetContents(String(${compiledArgs[0] ?? '""'}), env, request.url)) !== false)`;
+          case "preg_match": {
+            const pat = compiledArgs[0] ?? '""';
+            const subj = compiledArgs[1] ?? '""';
+            const thirdArgInner = rawArgs[2]?.namedChildren[0];
+            if (thirdArgInner && thirdArgInner.type === "variable_name") {
+              const outVar = cleanPhpVarName(thirdArgInner.text);
+              if (!scope.declaredVars.has(outVar)) {
+                scope.declaredVars.add(outVar);
+                scope.hoistedVars.add(outVar);
+              }
+              return `phpPregMatch(String(${pat}), String(${subj}), (m) => { ${outVar} = m; })`;
+            }
+            return `phpPregMatch(String(${pat}), String(${subj}))`;
+          }
+          case "preg_replace":
+            return `phpPregReplace(String(${compiledArgs[0] ?? '""'}), String(${compiledArgs[1] ?? '""'}), String(${compiledArgs[2] ?? '""'}))`;
+          case "parse_url":
+            return `phpParseUrl(String(${compiledArgs[0] ?? '""'})${compiledArgs[1] ? `, Number(${compiledArgs[1]})` : ""})`;
+          case "filter_var":
+            return `phpFilterVar(${compiledArgs[0] ?? "null"}, Number(${compiledArgs[1] ?? "0"}))`;
           case "json_encode":
-            return `JSON.stringify(${compiledArgs[0] ?? "null"})`;
+            return `phpJsonEncode(${compiledArgs[0] ?? "null"}${compiledArgs[1] ? `, Number(${compiledArgs[1]})` : ""})`;
           case "json_decode":
             return `JSON.parse(String(${compiledArgs[0] ?? '"null"'}))`;
           case "header":
@@ -337,11 +563,46 @@ export async function compilePhpAstToWorkersTs(params: {
           case "strtoupper":
             return `String(${compiledArgs[0] ?? '""'}).toUpperCase()`;
           case "trim":
-            return `String(${compiledArgs[0] ?? '""'}).trim()`;
+            return `phpTrim(String(${compiledArgs[0] ?? '""'})${compiledArgs[1] ? `, String(${compiledArgs[1]})` : ""})`;
+          case "ltrim":
+            return `phpLtrim(String(${compiledArgs[0] ?? '""'})${compiledArgs[1] ? `, String(${compiledArgs[1]})` : ""})`;
+          case "rtrim":
+            return `phpRtrim(String(${compiledArgs[0] ?? '""'})${compiledArgs[1] ? `, String(${compiledArgs[1]})` : ""})`;
+          case "str_replace":
+            return `String(${compiledArgs[2] ?? '""'}).split(String(${compiledArgs[0] ?? '""'})).join(String(${compiledArgs[1] ?? '""'}))`;
+          case "substr":
+            return compiledArgs[2]
+              ? `String(${compiledArgs[0] ?? '""'}).substr(Number(${compiledArgs[1] ?? "0"}), Number(${compiledArgs[2]}))`
+              : `String(${compiledArgs[0] ?? '""'}).slice(Number(${compiledArgs[1] ?? "0"}))`;
+          case "strpos":
+            return `((i) => (i === -1 ? false : i))(String(${compiledArgs[0] ?? '""'}).indexOf(String(${compiledArgs[1] ?? '""'})))`;
+          case "stripos":
+            return `((i) => (i === -1 ? false : i))(String(${compiledArgs[0] ?? '""'}).toLowerCase().indexOf(String(${compiledArgs[1] ?? '""'}).toLowerCase()))`;
+          case "urlencode":
+          case "rawurlencode":
+            return `encodeURIComponent(String(${compiledArgs[0] ?? '""'}))`;
+          case "urldecode":
+          case "rawurldecode":
+            return `decodeURIComponent(String(${compiledArgs[0] ?? '""'}))`;
+          case "base64_encode":
+            return `btoa(String(${compiledArgs[0] ?? '""'}))`;
+          case "base64_decode":
+            return `atob(String(${compiledArgs[0] ?? '""'}))`;
+          case "rand":
+          case "mt_rand":
+            return `phpRand(${compiledArgs[0] ?? "0"}, ${compiledArgs[1] ?? "2147483647"})`;
+          case "time":
+            return `Math.floor(Date.now() / 1000)`;
           case "intval":
             return `(parseInt(String(${compiledArgs[0] ?? '"0"'}), 10) || 0)`;
           case "floatval":
             return `(parseFloat(String(${compiledArgs[0] ?? '"0"'})) || 0)`;
+          case "is_array":
+            return `(Array.isArray(${compiledArgs[0] ?? "null"}) || (typeof ${compiledArgs[0] ?? "null"} === "object" && ${compiledArgs[0] ?? "null"} !== null))`;
+          case "is_string":
+            return `(typeof ${compiledArgs[0] ?? "null"} === "string")`;
+          case "is_numeric":
+            return `(!Number.isNaN(Number(${compiledArgs[0] ?? "NaN"})))`;
           case "count":
           case "sizeof": {
             const target = compiledArgs[0] ?? "[]";
@@ -355,14 +616,24 @@ export async function compilePhpAstToWorkersTs(params: {
             return `(${compiledArgs[1] ?? "[]"}).join(String(${compiledArgs[0] ?? '""'}))`;
           case "explode":
             return `String(${compiledArgs[1] ?? '""'}).split(String(${compiledArgs[0] ?? '""'}))`;
-          case "in_array":
-            return `Array.isArray(${compiledArgs[1] ?? "[]"}) && (${compiledArgs[1] ?? "[]"}).includes(${compiledArgs[0] ?? "undefined"})`;
+          case "in_array": {
+            const needle = compiledArgs[0] ?? "undefined";
+            const haystack = compiledArgs[1] ?? "[]";
+            const strict = compiledArgs[2];
+            if (strict) {
+              return `(Array.isArray(${haystack}) && (${strict} ? (${haystack}).includes(${needle}) : (${haystack}).some((x: any) => x == ${needle})))`;
+            }
+            return `(Array.isArray(${haystack}) && (${haystack}).some((x: any) => x == ${needle}))`;
+          }
           case "array_keys":
             return `Object.keys(${compiledArgs[0] ?? "{}"})`;
           case "array_values":
             return `Object.values(${compiledArgs[0] ?? "{}"})`;
+          case "basename":
+            return `String(${compiledArgs[0] ?? '""'}).split("/").pop() ?? ""`;
+          case "dirname":
+            return `String(${compiledArgs[0] ?? '""'}).split("/").slice(0, -1).join("/")`;
           default: {
-            // Only allow calls to functions defined in this PHP file
             const definedNames = new Set(
               root.namedChildren
                 .filter((c) => c.type === "function_definition")
@@ -394,17 +665,25 @@ export async function compilePhpAstToWorkersTs(params: {
     const line = node.startPosition.row + 1;
 
     switch (node.type) {
-      case "php_tag":
+      case "php_tag": {
+        inShortEcho = node.text.trim() === "<?=";
+        return [];
+      }
+
       case "comment":
         return [];
 
       case "text_interpolation": {
         const out: string[] = [];
+        let nextShortEcho = false;
         for (const child of node.namedChildren) {
           if (child.type === "text" && child.text.length > 0) {
             out.push(`${indent}outputChunks.push(${JSON.stringify(child.text)});`);
+          } else if (child.type === "php_tag") {
+            nextShortEcho = child.text.trim() === "<?=";
           }
         }
+        inShortEcho = nextShortEcho;
         return out;
       }
 
@@ -422,9 +701,31 @@ export async function compilePhpAstToWorkersTs(params: {
         return out;
       }
 
+      case "exit_statement": {
+        const out: string[] = [];
+        const argNode = node.namedChildren[0];
+        if (argNode) {
+          const expr = compileExpr(argNode, scope);
+          out.push(
+            `${indent}{ const __exitVal: any = ${expr}; if (typeof __exitVal !== "number") outputChunks.push(String(__exitVal ?? "")); }`
+          );
+        }
+        out.push(
+          `${indent}return new Response(outputChunks.join(""), { status: statusHolder.code, headers: responseHeaders });`
+        );
+        return out;
+      }
+
       case "expression_statement": {
         const exprNode = node.namedChildren[0];
         if (!exprNode) return [];
+
+        if (inShortEcho) {
+          inShortEcho = false;
+          const expr = compileExpr(exprNode, scope);
+          return [`${indent}outputChunks.push(String(${expr} ?? ""));`];
+        }
+
         if (exprNode.type === "assignment_expression") {
           const leftNode = exprNode.childForFieldName("left") ?? exprNode.namedChildren[0];
           const rightNode = exprNode.childForFieldName("right") ?? exprNode.namedChildren[1];
@@ -487,12 +788,17 @@ export async function compilePhpAstToWorkersTs(params: {
       }
 
       case "foreach_statement": {
-        // foreach ($items as $val) or foreach ($items as $key => $val)
         const collectionNode = node.namedChildren[0];
         const secondNode = node.namedChildren[1];
-        const bodyNode = node.childForFieldName("body") ?? node.namedChildren[node.namedChildren.length - 1];
+        const bodyNode =
+          node.childForFieldName("body") ??
+          node.namedChildren[node.namedChildren.length - 1];
         if (!collectionNode || !secondNode || !bodyNode) {
-          throw new UnsupportedPhpAstConstructError("foreach_statement", line, node.text);
+          throw new UnsupportedPhpAstConstructError(
+            "foreach_statement",
+            line,
+            node.text
+          );
         }
         const colExpr = compileExpr(collectionNode, scope);
         if (secondNode.type === "pair") {
@@ -502,14 +808,18 @@ export async function compilePhpAstToWorkersTs(params: {
           const vName = cleanPhpVarName(vNode?.text ?? "v");
           scope.declaredVars.add(kName);
           scope.declaredVars.add(vName);
-          const out = [`${indent}for (const [${kName}, ${vName}] of Object.entries(${colExpr} ?? {})) {`];
+          const out = [
+            `${indent}for (const [${kName}, ${vName}] of Object.entries(${colExpr} ?? {})) {`
+          ];
           out.push(...compileStatement(bodyNode, scope, `${indent}  `));
           out.push(`${indent}}`);
           return out;
         }
         const vName = cleanPhpVarName(secondNode.text);
         scope.declaredVars.add(vName);
-        const out = [`${indent}for (const ${vName} of Object.values(${colExpr} ?? [])) {`];
+        const out = [
+          `${indent}for (const ${vName} of Object.values(${colExpr} ?? [])) {`
+        ];
         out.push(...compileStatement(bodyNode, scope, `${indent}  `));
         out.push(`${indent}}`);
         return out;
@@ -519,7 +829,11 @@ export async function compilePhpAstToWorkersTs(params: {
         const condNode = node.childForFieldName("condition") ?? node.namedChildren[0];
         const bodyNode = node.childForFieldName("body") ?? node.namedChildren[1];
         if (!condNode || !bodyNode) {
-          throw new UnsupportedPhpAstConstructError("while_statement", line, node.text);
+          throw new UnsupportedPhpAstConstructError(
+            "while_statement",
+            line,
+            node.text
+          );
         }
         const out = [`${indent}while (${compileExpr(condNode, scope)}) {`];
         out.push(...compileStatement(bodyNode, scope, `${indent}  `));
@@ -528,7 +842,6 @@ export async function compilePhpAstToWorkersTs(params: {
       }
 
       case "for_statement": {
-        // Compile initialization, condition, update expressions safely
         const initNode = node.namedChildren[0];
         const condNode = node.namedChildren[1];
         const updateNode = node.namedChildren[2];
@@ -561,9 +874,16 @@ export async function compilePhpAstToWorkersTs(params: {
         const paramsNode = node.childForFieldName("parameters");
         const bodyNode = node.childForFieldName("body");
         if (!nameNode || !bodyNode) {
-          throw new UnsupportedPhpAstConstructError("function_definition", line, node.text);
+          throw new UnsupportedPhpAstConstructError(
+            "function_definition",
+            line,
+            node.text
+          );
         }
-        const fnScope: PhpCompileScope = { declaredVars: new Set() };
+        const fnScope: PhpCompileScope = {
+          declaredVars: new Set(),
+          hoistedVars: new Set()
+        };
         const fnParams: string[] = [];
         for (const p of paramsNode?.namedChildren ?? []) {
           const varNode = p.childForFieldName("name");
@@ -578,9 +898,16 @@ export async function compilePhpAstToWorkersTs(params: {
             }
           }
         }
-        const fnLines = [`function ${nameNode.text}(${fnParams.join(", ")}): any {`];
-        fnLines.push(...compileStatement(bodyNode, fnScope, "  "));
-        fnLines.push(`}`);
+        const bodyLines = compileStatement(bodyNode, fnScope, "  ");
+        const fnHoists = [...fnScope.hoistedVars].map(
+          (v) => `  let ${v}: any = undefined;`
+        );
+        const fnLines = [
+          `function ${nameNode.text}(${fnParams.join(", ")}): any {`,
+          ...fnHoists,
+          ...bodyLines,
+          `}`
+        ];
         helperFunctions.push(fnLines.join("\n"));
         return [];
       }
@@ -594,6 +921,10 @@ export async function compilePhpAstToWorkersTs(params: {
     mainLines.push(...compileStatement(child, mainScope, "  "));
   }
 
+  const mainHoists = [...mainScope.hoistedVars].map(
+    (v) => `  let ${v}: any = undefined;`
+  );
+
   const lines: string[] = [
     `// Deterministically migrated from ${params.sourcePath} via Tree-sitter PHP AST`,
     `import type { Env, ExecutionContext } from "${params.envImportPath}";`,
@@ -605,6 +936,125 @@ export async function compilePhpAstToWorkersTs(params: {
     `    .replace(/>/g, "&gt;")`,
     `    .replace(/"/g, "&quot;")`,
     `    .replace(/'/g, "&#039;");`,
+    `}`,
+    ``,
+    `function phpJsonEncode(value: unknown, flags = 0): string {`,
+    `  let out = JSON.stringify(value, null, (flags & 128) ? 2 : undefined) ?? "null";`,
+    `  if (flags & 1) out = out.replace(/</g, "\\\\u003C").replace(/>/g, "\\\\u003E");`,
+    `  if (flags & 2) out = out.replace(/&/g, "\\\\u0026");`,
+    `  if (flags & 4) out = out.replace(/'/g, "\\\\u0027");`,
+    `  if (flags & 8) out = out.replace(/\\\\"/g, "\\\\u0022");`,
+    `  return out;`,
+    `}`,
+    ``,
+    `function phpTrim(str: string, chars?: string): string {`,
+    `  if (!chars) return str.trim();`,
+    `  const esc = chars.replace(/[.*+?^$()|[\\]\\\\-]/g, "\\\\$&");`,
+    `  return str.replace(new RegExp("^[" + esc + "]+|[" + esc + "]+$", "g"), "");`,
+    `}`,
+    ``,
+    `function phpLtrim(str: string, chars?: string): string {`,
+    `  if (!chars) return str.trimStart();`,
+    `  const esc = chars.replace(/[.*+?^$()|[\\]\\\\-]/g, "\\\\$&");`,
+    `  return str.replace(new RegExp("^[" + esc + "]+", "g"), "");`,
+    `}`,
+    ``,
+    `function phpRtrim(str: string, chars?: string): string {`,
+    `  if (!chars) return str.trimEnd();`,
+    `  const esc = chars.replace(/[.*+?^$()|[\\]\\\\-]/g, "\\\\$&");`,
+    `  return str.replace(new RegExp("[" + esc + "]+$", "g"), "");`,
+    `}`,
+    ``,
+    `function phpCompilePcre(pattern: string): RegExp {`,
+    `  if (pattern.length < 2) return new RegExp(pattern);`,
+    `  const delim = pattern[0]!;`,
+    `  const closeDelim = delim === "(" ? ")" : delim === "[" ? "]" : delim === "{" ? "}" : delim === "<" ? ">" : delim;`,
+    `  const lastIdx = pattern.lastIndexOf(closeDelim);`,
+    `  if (lastIdx <= 0) return new RegExp(pattern);`,
+    `  const body = pattern.slice(1, lastIdx);`,
+    `  const rawFlags = pattern.slice(lastIdx + 1);`,
+    `  const jsFlags = [...new Set(rawFlags.split("").filter((f) => "imsu".includes(f)))].join("");`,
+    `  return new RegExp(body, jsFlags);`,
+    `}`,
+    ``,
+    `function phpPregMatch(pattern: string, subject: string, onMatch?: (matches: string[]) => void): number {`,
+    `  const re = phpCompilePcre(pattern);`,
+    `  const m = re.exec(subject);`,
+    `  if (!m) {`,
+    `    if (onMatch) onMatch([]);`,
+    `    return 0;`,
+    `  }`,
+    `  if (onMatch) onMatch(Array.from(m).map((v) => v ?? ""));`,
+    `  return 1;`,
+    `}`,
+    ``,
+    `function phpPregReplace(pattern: string, replacement: string, subject: string): string {`,
+    `  const base = phpCompilePcre(pattern);`,
+    `  const flags = base.flags.includes("g") ? base.flags : base.flags + "g";`,
+    `  return subject.replace(new RegExp(base.source, flags), replacement);`,
+    `}`,
+    ``,
+    `function phpParseUrl(input: string, component?: number): any {`,
+    `  try {`,
+    `    const u = new URL(input);`,
+    `    const parts: Record<string, any> = {};`,
+    `    if (u.protocol) parts.scheme = u.protocol.replace(/:$/, "");`,
+    `    if (u.hostname) parts.host = u.hostname;`,
+    `    if (u.port) parts.port = Number(u.port);`,
+    `    if (u.username) parts.user = decodeURIComponent(u.username);`,
+    `    if (u.password) parts.pass = decodeURIComponent(u.password);`,
+    `    if (u.pathname) parts.path = u.pathname;`,
+    `    if (u.search) parts.query = u.search.slice(1);`,
+    `    if (u.hash) parts.fragment = u.hash.slice(1);`,
+    `    if (component === undefined) return parts;`,
+    `    const map = ["scheme", "host", "port", "user", "pass", "path", "query", "fragment"];`,
+    `    return parts[map[component] ?? ""] ?? null;`,
+    `  } catch {`,
+    `    return false;`,
+    `  }`,
+    `}`,
+    ``,
+    `function phpFilterVar(value: unknown, filter: number): any {`,
+    `  const str = String(value ?? "");`,
+    `  if (filter === 273) {`,
+    `    try {`,
+    `      const u = new URL(str);`,
+    `      return u.protocol && u.hostname ? str : false;`,
+    `    } catch {`,
+    `      return false;`,
+    `    }`,
+    `  }`,
+    `  if (filter === 274) {`,
+    `    return /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(str) ? str : false;`,
+    `  }`,
+    `  if (filter === 257) {`,
+    `    return /^-?\\d+$/.test(str.trim()) ? Number(str.trim()) : false;`,
+    `  }`,
+    `  return str;`,
+    `}`,
+    ``,
+    `function phpRand(min = 0, max = 2147483647): number {`,
+    `  const lo = Math.ceil(Number(min));`,
+    `  const hi = Math.floor(Number(max));`,
+    `  return Math.floor(Math.random() * (hi - lo + 1)) + lo;`,
+    `}`,
+    ``,
+    `async function phpFileGetContents(pathArg: string, env: Env, requestUrl: string): Promise<string | false> {`,
+    `  try {`,
+    `    if (/^https?:\\/\\//i.test(pathArg)) {`,
+    `      const res = await fetch(pathArg);`,
+    `      return res.ok ? await res.text() : false;`,
+    `    }`,
+    `    const normalized = "/" + pathArg.replace(/^\\/+/, "");`,
+    `    const assets = (env as unknown as { ASSETS?: { fetch(r: Request): Promise<Response> } }).ASSETS;`,
+    `    if (assets) {`,
+    `      const assetRes = await assets.fetch(new Request(new URL(normalized, requestUrl)));`,
+    `      if (assetRes.ok) return await assetRes.text();`,
+    `    }`,
+    `    return false;`,
+    `  } catch {`,
+    `    return false;`,
+    `  }`,
     `}`,
     ``,
     `function applyPhpHeader(headers: Headers, status: { code: number }, rawHeader: string): void {`,
@@ -656,7 +1106,7 @@ export async function compilePhpAstToWorkersTs(params: {
     ``,
     `export async function handle(`,
     `  request: Request,`,
-    `  _env: Env,`,
+    `  env: Env,`,
     `  _ctx: ExecutionContext`,
     `): Promise<Response> {`,
     `  const url = new URL(request.url);`,
@@ -672,6 +1122,7 @@ export async function compilePhpAstToWorkersTs(params: {
     `  const responseHeaders = new Headers({ "Content-Type": "text/html; charset=utf-8" });`,
     `  const statusHolder = { code: 200 };`,
     `  const outputChunks: string[] = [];`,
+    ...mainHoists,
     ``,
     ...mainLines,
     ``,
@@ -731,17 +1182,17 @@ export class PhpNativeAdapter implements FrameworkAdapter {
   public readonly name = "PHP Native";
   public readonly priority = "P1" as const;
   public readonly supportedFeatures = [
-    "$_GET -> URLSearchParams",
-    "$_POST -> Request.formData() / Request.json()",
-    "$_SERVER -> Request method, URL, and headers",
+    "$_GET -> URLSearchParams, $_POST -> Request.formData()/json(), $_SERVER -> Request metadata",
     "header() & http_response_code() -> Workers Response Headers & status",
-    "json_encode() / json_decode() -> JSON.stringify() / JSON.parse()",
-    "Pure PHP functions, conditionals, foreach/for/while loops, string concatenation, and embedded HTML"
+    "json_encode() / json_decode(), preg_match(), parse_url(), filter_var(), rtrim/trim(), htmlspecialchars(), rand(), exit()",
+    "Read-only file_get_contents() -> Workers Static Assets (env.ASSETS.fetch) / Web fetch()",
+    "Apache .htaccess RewriteRule -> Workers router URL rewrites",
+    "Pure PHP functions, conditionals, foreach/for/while loops, short echo <?= ?> tags, and embedded HTML"
   ];
   public readonly unsupportedFeatures = [
     "Direct PDO / mysqli / pg_* TCP database drivers without D1 or Hyperdrive refactoring",
     "File-backed $_SESSION without Cookie / KV / Durable Objects strategy",
-    "Local disk writes (move_uploaded_file, file_put_contents) without Cloudflare R2",
+    "Mutable local disk writes (move_uploaded_file, file_put_contents, unlink) without Cloudflare R2",
     "OS command execution (exec, shell_exec, system)"
   ];
 
@@ -769,7 +1220,11 @@ export class PhpNativeAdapter implements FrameworkAdapter {
       entrypoints: project.entrypoints,
       routes: [],
       issues: [],
-      issueCounts: { compatible: 0, requiresMigration: project.files.length, unsupported: 0 },
+      issueCounts: {
+        compatible: 0,
+        requiresMigration: project.files.length,
+        unsupported: 0
+      },
       databaseMappings: [],
       storageMappings: [],
       summary: `PHP Native project (${project.files.length} file(s)).`
@@ -868,6 +1323,7 @@ export class PhpNativeAdapter implements FrameworkAdapter {
             ruleIds: [
               "php:ast-superglobals",
               "php:ast-headers-json",
+              "php:ast-readonly-assets",
               "php:ast-control-flow",
               "php:ast-embedded-html"
             ],
@@ -913,10 +1369,10 @@ export class PhpNativeAdapter implements FrameworkAdapter {
   }
 
   getRouteMetadata(
-    _project: ProjectContext,
+    project: ProjectContext,
     _plan: MigrationPlan,
     patches: FileTransformationPatch[]
-  ): { routeHandlers: RegisteredRouteHandler[] } {
+  ): { routeHandlers: RegisteredRouteHandler[]; urlRewrites: UrlRewriteRule[] } {
     const routeHandlers: RegisteredRouteHandler[] = [];
     let idx = 0;
 
@@ -951,7 +1407,15 @@ export class PhpNativeAdapter implements FrameworkAdapter {
       }
     }
 
-    return { routeHandlers };
+    const urlRewrites: UrlRewriteRule[] = [];
+    const htaccessFile = project.files.find(
+      (f) => f.relativePath === ".htaccess" || f.relativePath === "public/.htaccess"
+    );
+    if (htaccessFile?.content) {
+      urlRewrites.push(...parseHtaccessRewrites(htaccessFile.content));
+    }
+
+    return { routeHandlers, urlRewrites };
   }
 
   async validate(
