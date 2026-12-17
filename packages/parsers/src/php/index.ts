@@ -51,6 +51,9 @@ export interface PhpConstructUsage {
     | "session"
     | "file_upload"
     | "readonly_file"
+    | "raw_request_body"
+    | "http_outbound"
+    | "r2_write"
     | "filesystem"
     | "header"
     | "json_encode"
@@ -74,7 +77,10 @@ export interface PhpAstAnalysis {
   constructs: PhpConstructUsage[];
   hasEmbeddedHtml: boolean;
   isBladeTemplate: boolean;
+  /** True when the deterministic AST compiler can emit working Cloudflare Workers code */
   deterministicConvertible: boolean;
+  /** True when file uses stateful bindings (PDO/session/upload) where Optional AI can further refine idiomatic code */
+  aiRefinementRecommended: boolean;
   nonDeterministicReasons: string[];
 }
 
@@ -95,8 +101,11 @@ const READONLY_FILE_FUNCTIONS = new Set([
   "is_file"
 ]);
 
+const R2_WRITE_FUNCTIONS = new Set([
+  "file_put_contents"
+]);
+
 const FILESYSTEM_FUNCTIONS = new Set([
-  "file_put_contents",
   "fopen",
   "fwrite",
   "fread",
@@ -117,6 +126,18 @@ const SESSION_FUNCTIONS = new Set([
   "session_write_close"
 ]);
 
+const CURL_FUNCTIONS = new Set([
+  "curl_init",
+  "curl_setopt",
+  "curl_setopt_array",
+  "curl_exec",
+  "curl_getinfo",
+  "curl_error",
+  "curl_close"
+]);
+
+const UNSUPPORTED_CURL_OPT_REGEX = /\b(CURLOPT_PROXY|CURLOPT_COOKIEJAR|CURLOPT_COOKIEFILE|CURLOPT_SSLCERT|CURLOPT_SSLKEY|CURLOPT_INTERFACE)\b/;
+
 const EXEC_AND_EXT_FUNCTIONS = new Set([
   "exec",
   "shell_exec",
@@ -124,8 +145,6 @@ const EXEC_AND_EXT_FUNCTIONS = new Set([
   "passthru",
   "proc_open",
   "popen",
-  "curl_init",
-  "curl_exec",
   "mail",
   "imagecreatetruecolor",
   "imagick"
@@ -151,6 +170,7 @@ export async function analyzePhpSource(
     hasEmbeddedHtml: false,
     isBladeTemplate: filePath.toLowerCase().endsWith(".blade.php"),
     deterministicConvertible: true,
+    aiRefinementRecommended: false,
     nonDeterministicReasons: []
   };
 
@@ -210,23 +230,26 @@ export async function analyzePhpSource(
       }
 
       case "object_creation_expression": {
-        // e.g. new PDO(...) or new mysqli(...)
         const text = node.text;
         if (/^new\s+\\?PDO\b/i.test(text)) {
+          const engine = text.includes("pgsql:")
+            ? "postgresql"
+            : text.includes("sqlite:")
+              ? "sqlite"
+              : "mysql";
           analysis.constructs.push({
             kind: "pdo",
             identifier: "new PDO",
-            detail: text.includes("pgsql:")
-              ? "postgresql"
-              : text.includes("sqlite:")
-                ? "sqlite"
-                : "mysql",
+            detail: engine,
             line,
             column
           });
-          analysis.nonDeterministicReasons.push(
-            `PDO database connection at line ${line} requires Cloudflare D1 or Hyperdrive binding migration`
-          );
+          analysis.aiRefinementRecommended = true;
+          if (engine === "postgresql") {
+            analysis.nonDeterministicReasons.push(
+              `PDO PostgreSQL connection at line ${line} requires Cloudflare Hyperdrive pg client adaptation`
+            );
+          }
         } else if (/^new\s+\\?mysqli\b/i.test(text)) {
           analysis.constructs.push({
             kind: "mysqli",
@@ -235,6 +258,7 @@ export async function analyzePhpSource(
             line,
             column
           });
+          analysis.aiRefinementRecommended = true;
           analysis.nonDeterministicReasons.push(
             `mysqli connection at line ${line} requires Cloudflare D1 or Hyperdrive migration`
           );
@@ -246,6 +270,7 @@ export async function analyzePhpSource(
             line,
             column
           });
+          analysis.aiRefinementRecommended = true;
           analysis.nonDeterministicReasons.push(
             `SQLite3 instance at line ${line} requires Cloudflare D1 migration`
           );
@@ -259,7 +284,10 @@ export async function analyzePhpSource(
           let key: string | undefined;
           if (node.parent?.type === "subscript_expression") {
             const indexNode = node.parent.namedChildren[1];
-            if (indexNode && (indexNode.type === "string" || indexNode.type === "encapsed_string")) {
+            if (
+              indexNode &&
+              (indexNode.type === "string" || indexNode.type === "encapsed_string")
+            ) {
               key = indexNode.text.replace(/^['"]|['"]$/g, "");
             }
           }
@@ -279,9 +307,7 @@ export async function analyzePhpSource(
               line,
               column
             });
-            analysis.nonDeterministicReasons.push(
-              `$_SESSION state at line ${line} requires signed Cookie, KV, or Durable Objects session strategy`
-            );
+            analysis.aiRefinementRecommended = true;
           } else if (sg === "$_FILES") {
             analysis.constructs.push({
               kind: "file_upload",
@@ -290,9 +316,7 @@ export async function analyzePhpSource(
               line,
               column
             });
-            analysis.nonDeterministicReasons.push(
-              `$_FILES upload handling at line ${line} requires Request.formData() + Cloudflare R2 bucket`
-            );
+            analysis.aiRefinementRecommended = true;
           }
         }
         break;
@@ -330,9 +354,17 @@ export async function analyzePhpSource(
             line,
             column
           });
-          analysis.nonDeterministicReasons.push(
-            `move_uploaded_file() at line ${line} writes to local disk; migrate to Cloudflare R2`
-          );
+          analysis.aiRefinementRecommended = true;
+        } else if (
+          fnName === "file_get_contents" &&
+          /file_get_contents\s*\(\s*['"]php:\/\/input['"]\s*\)/i.test(node.text)
+        ) {
+          analysis.constructs.push({
+            kind: "raw_request_body",
+            identifier: fnName,
+            line,
+            column
+          });
         } else if (READONLY_FILE_FUNCTIONS.has(fnName)) {
           analysis.constructs.push({
             kind: "readonly_file",
@@ -340,6 +372,14 @@ export async function analyzePhpSource(
             line,
             column
           });
+        } else if (R2_WRITE_FUNCTIONS.has(fnName)) {
+          analysis.constructs.push({
+            kind: "r2_write",
+            identifier: fnName,
+            line,
+            column
+          });
+          analysis.aiRefinementRecommended = true;
         } else if (FILESYSTEM_FUNCTIONS.has(fnName)) {
           analysis.constructs.push({
             kind: "filesystem",
@@ -357,9 +397,7 @@ export async function analyzePhpSource(
             line,
             column
           });
-          analysis.nonDeterministicReasons.push(
-            `${fnName}() at line ${line} requires Cookie / KV / Durable Objects session replacement`
-          );
+          analysis.aiRefinementRecommended = true;
         } else if (fnName.startsWith("mysqli_")) {
           analysis.constructs.push({
             kind: "mysqli",
@@ -368,6 +406,7 @@ export async function analyzePhpSource(
             line,
             column
           });
+          analysis.aiRefinementRecommended = true;
           analysis.nonDeterministicReasons.push(
             `${fnName}() at line ${line} requires D1 or Hyperdrive database migration`
           );
@@ -379,9 +418,30 @@ export async function analyzePhpSource(
             line,
             column
           });
+          analysis.aiRefinementRecommended = true;
           analysis.nonDeterministicReasons.push(
             `${fnName}() at line ${line} requires Cloudflare Hyperdrive migration`
           );
+        } else if (CURL_FUNCTIONS.has(fnName)) {
+          const unsupportedOpt = UNSUPPORTED_CURL_OPT_REGEX.exec(node.text);
+          if (unsupportedOpt) {
+            analysis.constructs.push({
+              kind: "extension_or_exec",
+              identifier: unsupportedOpt[1]!,
+              line,
+              column
+            });
+            analysis.nonDeterministicReasons.push(
+              `Unsupported cURL option ${unsupportedOpt[1]} at line ${line} cannot run directly in Cloudflare Workers`
+            );
+          } else {
+            analysis.constructs.push({
+              kind: "http_outbound",
+              identifier: fnName,
+              line,
+              column
+            });
+          }
         } else if (EXEC_AND_EXT_FUNCTIONS.has(fnName)) {
           analysis.constructs.push({
             kind: "extension_or_exec",
@@ -408,7 +468,9 @@ export async function analyzePhpSource(
   walk(root);
 
   if (analysis.isBladeTemplate) {
-    analysis.nonDeterministicReasons.push("Laravel Blade template requires component migration");
+    analysis.nonDeterministicReasons.push(
+      "Laravel Blade template requires component migration"
+    );
   }
   if (analysis.hasSyntaxErrorNodes) {
     analysis.nonDeterministicReasons.push("PHP file contains syntax parse errors");

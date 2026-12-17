@@ -254,8 +254,8 @@ describe("Phase 5 — Deterministic Backend Migration (PHP Native, Node.js, Expr
     }
   });
 
-  it("preserves original sources, generates D1 SQL migrations, and reports explicit manual limitations for php-database, php-session, and unsupported-features", async () => {
-    // 1. php-database
+  it("deterministically compiles php-database (PDO->D1) and php-session (KV+R2) into working Workers handlers while keeping truly unsupported OS daemons flagged", async () => {
+    // 1. php-database: PDO -> Cloudflare D1 bridge runs deterministically without 501 stub!
     const phpDb = await scanDirectory({
       projectId: "p5_php_db",
       projectName: "PHP Catalog DB",
@@ -274,8 +274,7 @@ describe("Phase 5 — Deterministic Backend Migration (PHP Native, Node.js, Expr
     expect(dbOut.files.get("migrations/0001_schema.sql")?.content).toContain(
       "INTEGER PRIMARY KEY AUTOINCREMENT"
     );
-    expect(dbOut.files.get("src/handlers/products.ts")?.requiresManualReview).toBe(true);
-    expect(dbOut.files.has("original-source/products.php")).toBe(true);
+    expect(dbOut.files.get("src/handlers/products.ts")?.requiresManualReview).toBe(false);
     expect(dbOut.files.get("wrangler.jsonc")?.content).toContain(
       "<REPLACE_WITH_D1_DATABASE_ID>"
     );
@@ -285,7 +284,38 @@ describe("Phase 5 — Deterministic Backend Migration (PHP Native, Node.js, Expr
     expect(dbReadme).toContain("wrangler d1 migrations apply php-catalog-db-db --remote");
     expect(dbReadme).not.toContain("wrangler r2 bucket create");
 
-    // 2. php-session
+    const dbBuilt = await buildAndLoadWorkerBundle(dbOut.files);
+    try {
+      const fakeD1 = {
+        prepare(sql: string) {
+          return {
+            bind(prefix: string) {
+              return {
+                async all() {
+                  return {
+                    success: true,
+                    results: [{ id: 10, sku: `${prefix}99`, title: "D1 Auto Bridged", price_cents: 1500, sql }]
+                  };
+                }
+              };
+            }
+          };
+        }
+      };
+      const dbRes = await dbBuilt.worker.fetch(
+        new Request("https://edge.example.com/products.php?category=SKU-"),
+        { DB: fakeD1 },
+        dummyCtx
+      );
+      expect(dbRes.status).toBe(200);
+      const dbJson = (await dbRes.json()) as { items: Array<{ sku: string; title: string }> };
+      expect(dbJson.items[0]?.sku).toBe("SKU-%99");
+      expect(dbJson.items[0]?.title).toBe("D1 Auto Bridged");
+    } finally {
+      await fs.rm(dbBuilt.tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+
+    // 2. php-session: $_SESSION -> KV & move_uploaded_file -> R2 run deterministically!
     const phpSess = await scanDirectory({
       projectId: "p5_php_sess",
       projectName: "PHP Session App",
@@ -299,15 +329,73 @@ describe("Phase 5 — Deterministic Backend Migration (PHP Native, Node.js, Expr
       analysis: sessAnalysis,
       plan: sessPlan
     });
-    expect(sessOut.files.get("src/handlers/login.ts")?.requiresManualReview).toBe(true);
-    expect(sessOut.files.get("src/handlers/upload.ts")?.requiresManualReview).toBe(true);
-    expect(sessOut.files.has("original-source/login.php")).toBe(true);
+    expect(sessOut.files.get("src/handlers/login.ts")?.requiresManualReview).toBe(false);
+    expect(sessOut.files.get("src/handlers/upload.ts")?.requiresManualReview).toBe(false);
     expect(sessOut.files.get("wrangler.jsonc")?.content).toContain("r2_buckets");
     const sessReadme = sessOut.files.get("README.md")?.content ?? "";
     expect(sessReadme).toContain("npx wrangler r2 bucket create php-session-app-storage");
     expect(sessReadme).toContain("npx wrangler kv namespace create SESSION_KV");
 
-    // 3. unsupported-features
+    const sessBuilt = await buildAndLoadWorkerBundle(sessOut.files);
+    try {
+      const kvStore = new Map<string, string>();
+      const r2Store = new Map<string, ArrayBuffer>();
+      const mockEnv = {
+        SESSION_KV: {
+          async get(k: string) { return kvStore.get(k) ?? null; },
+          async put(k: string, v: string) { kvStore.set(k, v); },
+          async delete(k: string) { kvStore.delete(k); }
+        },
+        STORAGE: {
+          async put(k: string, v: ArrayBuffer) { r2Store.set(k, v); return {}; }
+        }
+      };
+
+      const loginPost = await sessBuilt.worker.fetch(
+        new Request("https://edge.example.com/login.php", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: "username=khalid"
+        }),
+        mockEnv,
+        dummyCtx
+      );
+      expect(loginPost.status).toBe(200);
+      expect(await loginPost.json()).toEqual({ user: "khalid" });
+      const setCookie = loginPost.headers.get("Set-Cookie") ?? "";
+      expect(setCookie).toContain("wf_sid=");
+      const cookiePair = setCookie.split(";")[0]!;
+
+      // Subsequent GET with wf_sid cookie restores authenticated_user from Workers KV!
+      const loginGet = await sessBuilt.worker.fetch(
+        new Request("https://edge.example.com/login.php", {
+          headers: { Cookie: cookiePair }
+        }),
+        mockEnv,
+        dummyCtx
+      );
+      expect(loginGet.status).toBe(200);
+      expect(await loginGet.json()).toEqual({ user: "khalid" });
+
+      // Multipart file upload streams directly into Cloudflare R2!
+      const form = new FormData();
+      form.append("avatar", new File(["png-bytes"], "profile.png", { type: "image/png" }));
+      const uploadRes = await sessBuilt.worker.fetch(
+        new Request("https://edge.example.com/upload.php", {
+          method: "POST",
+          body: form
+        }),
+        mockEnv,
+        dummyCtx
+      );
+      expect(uploadRes.status).toBe(200);
+      expect(await uploadRes.json()).toMatchObject({ uploaded: true });
+      expect(r2Store.has("uploads/profile.png")).toBe(true);
+    } finally {
+      await fs.rm(sessBuilt.tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+
+    // 3. unsupported-features: OS child_process/net/puppeteer STILL stay flagged for manual review
     const unsup = await scanDirectory({
       projectId: "p5_unsup",
       projectName: "Unsupported Daemon",
@@ -351,6 +439,81 @@ describe("Phase 5 — Deterministic Backend Migration (PHP Native, Node.js, Expr
     expect(reactOut.files.get("wrangler.jsonc")?.content).toContain(
       '"not_found_handling": "single-page-application"'
     );
+  });
+
+  it("deterministically compiles PHP JSON POST (php://input), cURL->fetch() inside helper functions, http_build_query, and unset() without manual review", async () => {
+    const project = scanExtractedFiles({
+      projectId: "p5_php_curl_webhook",
+      projectName: "PHP Webhook Proxy",
+      rawFiles: [
+        {
+          relativePath: "webhook.php",
+          data: Buffer.from(
+            `<?php\n` +
+              `function forwardEvent($endpoint, $payload) {\n` +
+              `  unset($payload['debug']);\n` +
+              `  $ch = curl_init();\n` +
+              `  curl_setopt_array($ch, [\n` +
+              `    CURLOPT_URL => $endpoint,\n` +
+              `    CURLOPT_POST => true,\n` +
+              `    CURLOPT_POSTFIELDS => http_build_query($payload),\n` +
+              `    CURLOPT_RETURNTRANSFER => true,\n` +
+              `    CURLOPT_TIMEOUT => 5\n` +
+              `  ]);\n` +
+              `  $res = curl_exec($ch);\n` +
+              `  $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);\n` +
+              `  curl_close($ch);\n` +
+              `  return ['status' => $code, 'body' => $res];\n` +
+              `}\n` +
+              `if ($_SERVER['REQUEST_METHOD'] === 'POST') {\n` +
+              `  header('Content-Type: application/json; charset=utf-8');\n` +
+              `  $raw = file_get_contents('php://input');\n` +
+              `  $json = json_decode($raw, true);\n` +
+              `  $reply = forwardEvent('https://api.webhook.test/events', ['event' => $json['event'], 'debug' => 'drop-me']);\n` +
+              `  echo json_encode($reply);\n` +
+              `  exit;\n` +
+              `}\n`
+          )
+        }
+      ],
+      config: { mode: "deterministic" }
+    });
+
+    const analysis = await analyzeProject(project);
+    expect(analysis.issueCounts.unsupported).toBe(0);
+    const plan = await createMigrationPlan(project, analysis);
+    const output = await executeMigrationTransformation({ project, analysis, plan });
+    expect(output.files.get("src/handlers/webhook.ts")?.requiresManualReview).toBe(false);
+
+    const { tempDir, worker } = await buildAndLoadWorkerBundle(output.files);
+    const originalFetch = globalThis.fetch;
+    let capturedBody = "";
+    let capturedContentType = "";
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      capturedBody = String(init?.body ?? "");
+      capturedContentType = new Headers(init?.headers).get("Content-Type") ?? "";
+      return new Response("accepted", { status: 202 });
+    }) as typeof fetch;
+
+    try {
+      const res = await worker.fetch(
+        new Request("https://edge.example.com/webhook.php", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ event: "order.paid" })
+        }),
+        {},
+        dummyCtx
+      );
+      expect(res.status).toBe(200);
+      expect(capturedContentType).toBe("application/x-www-form-urlencoded");
+      expect(capturedBody).toBe("event=order.paid");
+      expect(capturedBody).not.toContain("debug");
+      expect(await res.json()).toEqual({ status: 202, body: "accepted" });
+    } finally {
+      globalThis.fetch = originalFetch;
+      await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   });
 
   it("deterministically compiles PHP projects using file_get_contents(__DIR__ . '/config.js'), preg_match, parse_url, filter_var, <?= ?> short tags, and .htaccess RewriteRules", async () => {

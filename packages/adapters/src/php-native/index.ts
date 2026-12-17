@@ -89,6 +89,23 @@ const PHP_BUILTIN_CONSTANTS: Record<string, string> = {
   JSON_UNESCAPED_SLASHES: "64",
   JSON_PRETTY_PRINT: "128",
   JSON_UNESCAPED_UNICODE: "256",
+  CURLOPT_URL: '"CURLOPT_URL"',
+  CURLOPT_POST: '"CURLOPT_POST"',
+  CURLOPT_CUSTOMREQUEST: '"CURLOPT_CUSTOMREQUEST"',
+  CURLOPT_HTTPHEADER: '"CURLOPT_HTTPHEADER"',
+  CURLOPT_POSTFIELDS: '"CURLOPT_POSTFIELDS"',
+  CURLOPT_TIMEOUT: '"CURLOPT_TIMEOUT"',
+  CURLOPT_TIMEOUT_MS: '"CURLOPT_TIMEOUT_MS"',
+  CURLOPT_CONNECTTIMEOUT: '"CURLOPT_CONNECTTIMEOUT"',
+  CURLOPT_FOLLOWLOCATION: '"CURLOPT_FOLLOWLOCATION"',
+  CURLOPT_MAXREDIRS: '"CURLOPT_MAXREDIRS"',
+  CURLOPT_RETURNTRANSFER: '"CURLOPT_RETURNTRANSFER"',
+  CURLOPT_USERAGENT: '"CURLOPT_USERAGENT"',
+  CURLOPT_HEADER: '"CURLOPT_HEADER"',
+  CURLOPT_SSL_VERIFYPEER: '"CURLOPT_SSL_VERIFYPEER"',
+  CURLOPT_SSL_VERIFYHOST: '"CURLOPT_SSL_VERIFYHOST"',
+  CURLINFO_HTTP_CODE: '"CURLINFO_HTTP_CODE"',
+  CURLINFO_RESPONSE_CODE: '"CURLINFO_RESPONSE_CODE"',
   PHP_URL_SCHEME: "0",
   PHP_URL_HOST: "1",
   PHP_URL_PORT: "2",
@@ -152,10 +169,8 @@ export function parseHtaccessRewrites(htaccessContent: string): UrlRewriteRule[]
     const targetRaw = match[2]!;
     const flagsRaw = match[3] ?? "";
 
-    // Ignore passthrough "-" rules
     if (targetRaw === "-") continue;
 
-    // Validate regex compiles safely in JS
     try {
       new RegExp(patternSource);
     } catch {
@@ -200,8 +215,11 @@ export function parseHtaccessRewrites(htaccessContent: string): UrlRewriteRule[]
 
 /**
  * Compiles a verified deterministic PHP file into a TypeScript Cloudflare Workers handler
- * by walking its Tree-sitter PHP AST. Throws UnsupportedPhpAstConstructError if any
- * unmapped construct is encountered so we never emit guessed business logic.
+ * by walking its Tree-sitter PHP AST. Supports:
+ * - Superglobals: $_GET, $_POST, $_SERVER, $_COOKIE, $_SESSION (Workers KV), $_FILES (R2)
+ * - Streams & HTTP: php://input, read-only file_get_contents -> ASSETS/fetch, file_put_contents/move_uploaded_file -> R2, standard cURL -> fetch()
+ * - Database: PDO prepared statements -> Cloudflare D1 (env.DB)
+ * - Control flow, async helper functions, unset(), short echo <?= ?>, and embedded HTML.
  */
 export async function compilePhpAstToWorkersTs(params: {
   sourceCode: string;
@@ -221,6 +239,13 @@ export async function compilePhpAstToWorkersTs(params: {
   const phpDirConst = computePhpDirConstant(params.sourcePath);
   const phpFileConst = `/${params.sourcePath.replace(/^public\//, "")}`;
 
+  const definedFunctionNames = new Set(
+    root.namedChildren
+      .filter((c) => c.type === "function_definition")
+      .map((c) => c.childForFieldName("name")?.text)
+      .filter((n): n is string => Boolean(n))
+  );
+
   const helperFunctions: string[] = [];
   const mainLines: string[] = [];
   const mainScope: PhpCompileScope = {
@@ -228,7 +253,6 @@ export async function compilePhpAstToWorkersTs(params: {
     hoistedVars: new Set()
   };
 
-  // Track short echo mode `<?= ... ?>` across sequential siblings in Tree-sitter PHP AST
   let inShortEcho = false;
 
   function compileStringNode(node: PhpSyntaxNode, scope: PhpCompileScope): string {
@@ -247,15 +271,11 @@ export async function compilePhpAstToWorkersTs(params: {
 
       if (!hasInterpolation) {
         let decoded = "";
-        if (node.namedChildren.length === 0) {
-          decoded = "";
-        } else {
-          for (const child of node.namedChildren) {
-            if (child.type === "escape_sequence") {
-              decoded += decodePhpDoubleQuotedEscape(child.text);
-            } else {
-              decoded += child.text;
-            }
+        for (const child of node.namedChildren) {
+          if (child.type === "escape_sequence") {
+            decoded += decodePhpDoubleQuotedEscape(child.text);
+          } else {
+            decoded += child.text;
           }
         }
         return JSON.stringify(decoded);
@@ -277,6 +297,33 @@ export async function compilePhpAstToWorkersTs(params: {
     }
 
     return JSON.stringify(node.text);
+  }
+
+  /**
+   * Compiles an lvalue (assignment target or unset target) without optional chaining.
+   */
+  function compileLvalue(node: PhpSyntaxNode, scope: PhpCompileScope): string {
+    if (node.type === "variable_name") {
+      if (node.text === "$_SESSION") return "sessionState.data";
+      return cleanPhpVarName(node.text);
+    }
+    if (node.type === "subscript_expression") {
+      const target = node.namedChildren[0];
+      const index = node.namedChildren[1];
+      if (!target || !index) {
+        throw new UnsupportedPhpAstConstructError(
+          "subscript_lvalue",
+          node.startPosition.row + 1,
+          node.text
+        );
+      }
+      const idxExpr = compileExpr(index, scope);
+      if (target.type === "variable_name" && target.text === "$_SESSION") {
+        return `sessionState.data[String(${idxExpr})]`;
+      }
+      return `${compileLvalue(target, scope)}[${idxExpr}]`;
+    }
+    return compileExpr(node, scope);
   }
 
   function compileExpr(node: PhpSyntaxNode, scope: PhpCompileScope): string {
@@ -313,10 +360,55 @@ export async function compilePhpAstToWorkersTs(params: {
         return node.text;
       }
 
+      case "class_constant_access_expression": {
+        const clsName = node.namedChildren[0]?.text ?? "";
+        const constName = node.namedChildren[1]?.text ?? "";
+        if (clsName.toUpperCase() === "PDO") {
+          return JSON.stringify(`PDO::${constName}`);
+        }
+        return JSON.stringify(`${clsName}::${constName}`);
+      }
+
+      case "object_creation_expression": {
+        const clsNode = node.namedChildren[0];
+        const clsName = clsNode?.text.replace(/^\\+/, "") ?? "";
+        if (clsName.toUpperCase() === "PDO") {
+          return `phpCreatePdoD1Bridge(env)`;
+        }
+        throw new UnsupportedPhpAstConstructError(
+          `object_creation:${clsName}`,
+          line,
+          node.text
+        );
+      }
+
+      case "member_call_expression": {
+        const objNode = node.childForFieldName("object") ?? node.namedChildren[0];
+        const methodNode = node.childForFieldName("name") ?? node.namedChildren[1];
+        const argsNode = node.childForFieldName("arguments") ?? node.namedChildren[2];
+        if (!objNode || !methodNode) {
+          throw new UnsupportedPhpAstConstructError(
+            "member_call_expression",
+            line,
+            node.text
+          );
+        }
+        const objExpr = compileExpr(objNode, scope);
+        const methodName = methodNode.text;
+        const compiledArgs = (argsNode?.namedChildren ?? []).map((a) =>
+          compileExpr(a, scope)
+        );
+        return `(await (${objExpr})[${JSON.stringify(methodName)}](${compiledArgs.join(", ")}))`;
+      }
+
       case "variable_name": {
         if (node.text === "$_GET") return "Object.fromEntries(queryParams.entries())";
         if (node.text === "$_POST") return "postParams";
         if (node.text === "$_SERVER") return "serverMeta";
+        if (node.text === "$_SESSION") return "sessionState.data";
+        if (node.text === "$_FILES") return "uploadedFiles";
+        if (node.text === "$_COOKIE") return "cookieMap";
+        if (node.text === "$_REQUEST") return "{ ...Object.fromEntries(queryParams.entries()), ...postParams }";
         if (node.text.startsWith("$_")) {
           throw new UnsupportedPhpAstConstructError("superglobal", line, node.text);
         }
@@ -343,6 +435,15 @@ export async function compilePhpAstToWorkersTs(params: {
           }
           if (target.text === "$_SERVER") {
             return `(serverMeta[String(${compiledIdx})] ?? "")`;
+          }
+          if (target.text === "$_SESSION") {
+            return `(sessionState.data[String(${compiledIdx})] ?? undefined)`;
+          }
+          if (target.text === "$_FILES") {
+            return `(uploadedFiles[String(${compiledIdx})] ?? undefined)`;
+          }
+          if (target.text === "$_COOKIE") {
+            return `(cookieMap[String(${compiledIdx})] ?? undefined)`;
           }
           if (target.text.startsWith("$_")) {
             throw new UnsupportedPhpAstConstructError(
@@ -421,7 +522,7 @@ export async function compilePhpAstToWorkersTs(params: {
           );
         }
         const rhs = compileExpr(rightNode, scope);
-        if (leftNode.type === "variable_name") {
+        if (leftNode.type === "variable_name" && !leftNode.text.startsWith("$_")) {
           const varName = cleanPhpVarName(leftNode.text);
           if (!scope.declaredVars.has(varName)) {
             scope.declaredVars.add(varName);
@@ -429,7 +530,7 @@ export async function compilePhpAstToWorkersTs(params: {
           }
           return `(${varName} = ${rhs})`;
         }
-        return `(${compileExpr(leftNode, scope)} = ${rhs})`;
+        return `(${compileLvalue(leftNode, scope)} = ${rhs})`;
       }
 
       case "augmented_assignment_expression": {
@@ -445,7 +546,7 @@ export async function compilePhpAstToWorkersTs(params: {
         const opRaw = params.sourceCode
           .slice(leftNode.endIndex, rightNode.startIndex)
           .trim();
-        const lhs = compileExpr(leftNode, scope);
+        const lhs = compileLvalue(leftNode, scope);
         const rhs = compileExpr(rightNode, scope);
         if (opRaw === ".=") {
           return `(${lhs} = String(${lhs} ?? "") + String(${rhs} ?? ""))`;
@@ -524,10 +625,43 @@ export async function compilePhpAstToWorkersTs(params: {
             return `(!${expr} || ${expr} === "0" || (Array.isArray(${expr}) && ${expr}.length === 0))`;
           }
           case "file_get_contents":
+            if (/php:\/\/input/i.test(rawArgs[0]?.text ?? "")) {
+              return "rawRequestBody";
+            }
             return `(await phpFileGetContents(String(${compiledArgs[0] ?? '""'}), env, request.url))`;
+          case "file_put_contents":
+            return `(await phpFilePutContents(String(${compiledArgs[0] ?? '""'}), String(${compiledArgs[1] ?? '""'}), env))`;
+          case "move_uploaded_file":
+            return `(await phpMoveUploadedFile(String(${compiledArgs[0] ?? '""'}), String(${compiledArgs[1] ?? '""'}), uploadedFiles, env))`;
           case "file_exists":
           case "is_file":
             return `((await phpFileGetContents(String(${compiledArgs[0] ?? '""'}), env, request.url)) !== false)`;
+          case "session_start":
+            return `(await phpSessionStart(request, env, sessionState))`;
+          case "session_unset":
+            return `(sessionState.data = {}, true)`;
+          case "session_destroy":
+            return `(await phpSessionDestroy(env, sessionState))`;
+          case "session_regenerate_id":
+            return `(sessionState.id = crypto.randomUUID(), sessionState.dirty = true, true)`;
+          case "session_write_close":
+            return `(await phpSessionCommit(env, sessionState, responseHeaders))`;
+          case "http_build_query":
+            return `phpHttpBuildQuery(${compiledArgs[0] ?? "{}"})`;
+          case "curl_init":
+            return `phpCurlInit(${compiledArgs[0] ?? "undefined"})`;
+          case "curl_setopt":
+            return `phpCurlSetOpt(${compiledArgs[0]}, ${compiledArgs[1]}, ${compiledArgs[2]})`;
+          case "curl_setopt_array":
+            return `phpCurlSetOptArray(${compiledArgs[0]}, ${compiledArgs[1]})`;
+          case "curl_exec":
+            return `(await phpCurlExec(${compiledArgs[0]}))`;
+          case "curl_getinfo":
+            return `phpCurlGetInfo(${compiledArgs[0]}, ${compiledArgs[1] ?? "undefined"})`;
+          case "curl_error":
+            return `((${compiledArgs[0]})?.lastError ?? "")`;
+          case "curl_close":
+            return `undefined`;
           case "preg_match": {
             const pat = compiledArgs[0] ?? '""';
             const subj = compiledArgs[1] ?? '""';
@@ -551,7 +685,7 @@ export async function compilePhpAstToWorkersTs(params: {
           case "json_encode":
             return `phpJsonEncode(${compiledArgs[0] ?? "null"}${compiledArgs[1] ? `, Number(${compiledArgs[1]})` : ""})`;
           case "json_decode":
-            return `JSON.parse(String(${compiledArgs[0] ?? '"null"'}))`;
+            return `phpJsonDecode(String(${compiledArgs[0] ?? '"null"'}))`;
           case "header":
             return `applyPhpHeader(responseHeaders, statusHolder, String(${compiledArgs[0] ?? '""'}))`;
           case "http_response_code":
@@ -634,14 +768,8 @@ export async function compilePhpAstToWorkersTs(params: {
           case "dirname":
             return `String(${compiledArgs[0] ?? '""'}).split("/").slice(0, -1).join("/")`;
           default: {
-            const definedNames = new Set(
-              root.namedChildren
-                .filter((c) => c.type === "function_definition")
-                .map((c) => c.childForFieldName("name")?.text)
-                .filter(Boolean)
-            );
-            if (definedNames.has(fnName)) {
-              return `${fnName}(${compiledArgs.join(", ")})`;
+            if (definedFunctionNames.has(fnName)) {
+              return `(await ${fnName}(${compiledArgs.join(", ")}))`;
             }
             throw new UnsupportedPhpAstConstructError(
               `function_call:${fnName}`,
@@ -701,6 +829,27 @@ export async function compilePhpAstToWorkersTs(params: {
         return out;
       }
 
+      case "unset_statement": {
+        const out: string[] = [];
+        for (const targetNode of node.namedChildren) {
+          if (targetNode.type === "subscript_expression") {
+            const base = targetNode.namedChildren[0];
+            const idx = targetNode.namedChildren[1];
+            if (base && idx) {
+              const baseExpr = compileLvalue(base, scope);
+              const idxExpr = compileExpr(idx, scope);
+              out.push(
+                `${indent}if (${baseExpr} && typeof ${baseExpr} === "object") delete (${baseExpr})[${idxExpr}];`
+              );
+            }
+          } else if (targetNode.type === "variable_name") {
+            const varName = compileLvalue(targetNode, scope);
+            out.push(`${indent}${varName} = undefined;`);
+          }
+        }
+        return out;
+      }
+
       case "exit_statement": {
         const out: string[] = [];
         const argNode = node.namedChildren[0];
@@ -710,9 +859,7 @@ export async function compilePhpAstToWorkersTs(params: {
             `${indent}{ const __exitVal: any = ${expr}; if (typeof __exitVal !== "number") outputChunks.push(String(__exitVal ?? "")); }`
           );
         }
-        out.push(
-          `${indent}return new Response(outputChunks.join(""), { status: statusHolder.code, headers: responseHeaders });`
-        );
+        out.push(`${indent}return await finalizeResponse();`);
         return out;
       }
 
@@ -729,7 +876,7 @@ export async function compilePhpAstToWorkersTs(params: {
         if (exprNode.type === "assignment_expression") {
           const leftNode = exprNode.childForFieldName("left") ?? exprNode.namedChildren[0];
           const rightNode = exprNode.childForFieldName("right") ?? exprNode.namedChildren[1];
-          if (leftNode?.type === "variable_name" && rightNode) {
+          if (leftNode?.type === "variable_name" && !leftNode.text.startsWith("$_") && rightNode) {
             const varName = cleanPhpVarName(leftNode.text);
             const rhs = compileExpr(rightNode, scope);
             if (!scope.declaredVars.has(varName)) {
@@ -903,7 +1050,7 @@ export async function compilePhpAstToWorkersTs(params: {
           (v) => `  let ${v}: any = undefined;`
         );
         const fnLines = [
-          `function ${nameNode.text}(${fnParams.join(", ")}): any {`,
+          `async function ${nameNode.text}(${fnParams.join(", ")}): Promise<any> {`,
           ...fnHoists,
           ...bodyLines,
           `}`
@@ -945,6 +1092,10 @@ export async function compilePhpAstToWorkersTs(params: {
     `  if (flags & 4) out = out.replace(/'/g, "\\\\u0027");`,
     `  if (flags & 8) out = out.replace(/\\\\"/g, "\\\\u0022");`,
     `  return out;`,
+    `}`,
+    ``,
+    `function phpJsonDecode(raw: string): any {`,
+    `  try { return JSON.parse(raw || "null"); } catch { return null; }`,
     `}`,
     ``,
     `function phpTrim(str: string, chars?: string): string {`,
@@ -1039,6 +1190,195 @@ export async function compilePhpAstToWorkersTs(params: {
     `  return Math.floor(Math.random() * (hi - lo + 1)) + lo;`,
     `}`,
     ``,
+    `function phpHttpBuildQuery(data: unknown): string {`,
+    `  if (!data || typeof data !== "object") return "";`,
+    `  const params = new URLSearchParams();`,
+    `  for (const [k, v] of Object.entries(data as Record<string, unknown>)) {`,
+    `    if (v !== undefined && v !== null) params.append(k, String(v));`,
+    `  }`,
+    `  return params.toString();`,
+    `}`,
+    ``,
+    `interface PhpCurlHandle {`,
+    `  url: string;`,
+    `  method: string;`,
+    `  headers: Headers;`,
+    `  body?: string;`,
+    `  isFormEncoded?: boolean;`,
+    `  timeoutMs?: number;`,
+    `  redirect: RequestRedirect;`,
+    `  lastStatus: number;`,
+    `  lastError: string;`,
+    `}`,
+    `function phpCurlInit(url?: unknown): PhpCurlHandle {`,
+    `  return { url: String(url ?? ""), method: "GET", headers: new Headers(), redirect: "manual", lastStatus: 0, lastError: "" };`,
+    `}`,
+    `function phpCurlSetOpt(ch: PhpCurlHandle, option: unknown, value: unknown): boolean {`,
+    `  switch (String(option)) {`,
+    `    case "CURLOPT_URL": ch.url = String(value); break;`,
+    `    case "CURLOPT_POST": if (value) ch.method = "POST"; break;`,
+    `    case "CURLOPT_CUSTOMREQUEST": ch.method = String(value).toUpperCase(); break;`,
+    `    case "CURLOPT_POSTFIELDS":`,
+    `      if (value && typeof value === "object" && !(value instanceof URLSearchParams)) {`,
+    `        ch.body = phpHttpBuildQuery(value);`,
+    `        ch.isFormEncoded = true;`,
+    `      } else {`,
+    `        ch.body = value instanceof URLSearchParams ? value.toString() : String(value ?? "");`,
+    `        ch.isFormEncoded = !ch.body.trim().startsWith("{") && !ch.body.trim().startsWith("[");`,
+    `      }`,
+    `      break;`,
+    `    case "CURLOPT_TIMEOUT": ch.timeoutMs = Number(value) * 1000; break;`,
+    `    case "CURLOPT_TIMEOUT_MS": ch.timeoutMs = Number(value); break;`,
+    `    case "CURLOPT_FOLLOWLOCATION": ch.redirect = value ? "follow" : "manual"; break;`,
+    `    case "CURLOPT_USERAGENT": ch.headers.set("User-Agent", String(value)); break;`,
+    `    case "CURLOPT_HTTPHEADER":`,
+    `      if (Array.isArray(value)) {`,
+    `        for (const h of value) {`,
+    `          const i = String(h).indexOf(":");`,
+    `          if (i > 0) ch.headers.set(String(h).slice(0, i).trim(), String(h).slice(i + 1).trim());`,
+    `        }`,
+    `      }`,
+    `      break;`,
+    `  }`,
+    `  return true;`,
+    `}`,
+    `function phpCurlSetOptArray(ch: PhpCurlHandle, opts: Record<string, unknown>): boolean {`,
+    `  if (opts && typeof opts === "object") {`,
+    `    for (const [k, v] of Object.entries(opts)) phpCurlSetOpt(ch, k, v);`,
+    `  }`,
+    `  return true;`,
+    `}`,
+    `async function phpCurlExec(ch: PhpCurlHandle): Promise<string | false> {`,
+    `  try {`,
+    `    const hdrs = new Headers(ch.headers);`,
+    `    if (ch.body !== undefined && ch.isFormEncoded && !hdrs.has("Content-Type")) {`,
+    `      hdrs.set("Content-Type", "application/x-www-form-urlencoded");`,
+    `    }`,
+    `    const r = await fetch(ch.url, {`,
+    `      method: ch.method,`,
+    `      headers: hdrs,`,
+    `      body: ch.method === "GET" || ch.method === "HEAD" ? undefined : ch.body,`,
+    `      redirect: ch.redirect,`,
+    `      signal: ch.timeoutMs ? AbortSignal.timeout(ch.timeoutMs) : undefined`,
+    `    });`,
+    `    ch.lastStatus = r.status;`,
+    `    return await r.text();`,
+    `  } catch (e) {`,
+    `    ch.lastError = e instanceof Error ? e.message : String(e);`,
+    `    return false;`,
+    `  }`,
+    `}`,
+    `function phpCurlGetInfo(ch: PhpCurlHandle, key: unknown): number {`,
+    `  const k = String(key);`,
+    `  return k === "CURLINFO_HTTP_CODE" || k === "CURLINFO_RESPONSE_CODE" ? ch.lastStatus : 0;`,
+    `}`,
+    ``,
+    `// Cloudflare D1 runtime adapter for PHP PDO prepared statements`,
+    `function phpRewriteNamedParamsToD1(sql: string, params?: Record<string, unknown> | unknown[]): { sql: string; values: unknown[] } {`,
+    `  if (!params) return { sql, values: [] };`,
+    `  if (Array.isArray(params)) return { sql, values: params };`,
+    `  const values: unknown[] = [];`,
+    `  const rewritten = sql.replace(/:([A-Za-z_][A-Za-z0-9_]*)/g, (_m, name: string) => {`,
+    `    const val = Object.prototype.hasOwnProperty.call(params, ":" + name) ? params[":" + name] : params[name];`,
+    `    values.push(val ?? null);`,
+    `    return "?" + String(values.length);`,
+    `  });`,
+    `  return { sql: rewritten, values };`,
+    `}`,
+    `function phpCreatePdoD1Bridge(env: Env) {`,
+    `  const db = (env as unknown as { DB?: { prepare(sql: string): any } }).DB;`,
+    `  const makeStmt = (sqlText: string) => {`,
+    `    let rows: any[] = [];`,
+    `    let cursor = 0;`,
+    `    let changes = 0;`,
+    `    const stmtObj = {`,
+    `      async execute(params?: Record<string, unknown> | unknown[]) {`,
+    `        if (!db) throw new Error("Cloudflare D1 binding 'DB' is not configured in wrangler.jsonc");`,
+    `        const { sql, values } = phpRewriteNamedParamsToD1(sqlText, params);`,
+    `        let prepared = db.prepare(sql);`,
+    `        if (values.length > 0) prepared = prepared.bind(...values);`,
+    `        const isSelect = /^\\s*(?:SELECT|PRAGMA|WITH)\\b/i.test(sql);`,
+    `        if (isSelect) {`,
+    `          const res = await prepared.all();`,
+    `          rows = Array.isArray(res?.results) ? res.results : [];`,
+    `          cursor = 0;`,
+    `          changes = rows.length;`,
+    `        } else {`,
+    `          const res = await prepared.run();`,
+    `          rows = [];`,
+    `          changes = Number(res?.meta?.changes ?? 0);`,
+    `        }`,
+    `        return true;`,
+    `      },`,
+    `      async fetchAll(_mode?: unknown) { return rows; },`,
+    `      async fetch(_mode?: unknown) { return cursor < rows.length ? rows[cursor++] : false; },`,
+    `      async fetchColumn(colIdx = 0) {`,
+    `        const row = cursor < rows.length ? rows[cursor++] : null;`,
+    `        if (!row) return false;`,
+    `        return Object.values(row)[Number(colIdx)] ?? false;`,
+    `      },`,
+    `      async rowCount() { return changes; }`,
+    `    };`,
+    `    return stmtObj;`,
+    `  };`,
+    `  return {`,
+    `    async prepare(sqlText: string) { return makeStmt(String(sqlText)); },`,
+    `    async query(sqlText: string) { const s = makeStmt(String(sqlText)); await s.execute(); return s; },`,
+    `    async exec(sqlText: string) { const s = makeStmt(String(sqlText)); await s.execute(); return await s.rowCount(); }`,
+    `  };`,
+    `}`,
+    ``,
+    `// Cloudflare Workers KV runtime adapter for PHP $_SESSION`,
+    `interface PhpSessionState { id: string; started: boolean; dirty: boolean; destroyed: boolean; data: Record<string, any>; }`,
+    `function parseCookieHeader(header: string): Record<string, string> {`,
+    `  const out: Record<string, string> = {};`,
+    `  for (const part of header.split(";")) {`,
+    `    const i = part.indexOf("=");`,
+    `    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());`,
+    `  }`,
+    `  return out;`,
+    `}`,
+    `async function phpSessionStart(request: Request, env: Env, state: PhpSessionState): Promise<boolean> {`,
+    `  state.started = true;`,
+    `  const cookies = parseCookieHeader(request.headers.get("cookie") ?? "");`,
+    `  const existingId = cookies["wf_sid"];`,
+    `  const kv = (env as unknown as { SESSION_KV?: { get(k: string): Promise<string | null> } }).SESSION_KV;`,
+    `  if (existingId && /^[A-Za-z0-9_-]{8,128}$/.test(existingId)) {`,
+    `    state.id = existingId;`,
+    `    if (kv) {`,
+    `      const raw = await kv.get("session:" + existingId);`,
+    `      if (raw) { try { state.data = JSON.parse(raw); } catch { state.data = {}; } }`,
+    `    }`,
+    `  } else {`,
+    `    state.id = crypto.randomUUID();`,
+    `    state.dirty = true;`,
+    `  }`,
+    `  return true;`,
+    `}`,
+    `async function phpSessionDestroy(env: Env, state: PhpSessionState): Promise<boolean> {`,
+    `  const kv = (env as unknown as { SESSION_KV?: { delete(k: string): Promise<void> } }).SESSION_KV;`,
+    `  if (kv && state.id) await kv.delete("session:" + state.id);`,
+    `  state.data = {};`,
+    `  state.destroyed = true;`,
+    `  return true;`,
+    `}`,
+    `async function phpSessionCommit(env: Env, state: PhpSessionState, headers: Headers): Promise<boolean> {`,
+    `  if (!state.started) return false;`,
+    `  const kv = (env as unknown as { SESSION_KV?: { put(k: string, v: string, opts?: { expirationTtl?: number }): Promise<void> } }).SESSION_KV;`,
+    `  if (state.destroyed) {`,
+    `    headers.append("Set-Cookie", "wf_sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax");`,
+    `    return true;`,
+    `  }`,
+    `  if (kv && state.id) {`,
+    `    await kv.put("session:" + state.id, JSON.stringify(state.data), { expirationTtl: 86400 });`,
+    `  }`,
+    `  if (state.id) {`,
+    `    headers.append("Set-Cookie", "wf_sid=" + encodeURIComponent(state.id) + "; Path=/; HttpOnly; SameSite=Lax");`,
+    `  }`,
+    `  return true;`,
+    `}`,
+    ``,
+    `// Cloudflare Workers Static Assets & R2 runtime adapters for file reads/uploads/writes`,
     `async function phpFileGetContents(pathArg: string, env: Env, requestUrl: string): Promise<string | false> {`,
     `  try {`,
     `    if (/^https?:\\/\\//i.test(pathArg)) {`,
@@ -1051,10 +1391,34 @@ export async function compilePhpAstToWorkersTs(params: {
     `      const assetRes = await assets.fetch(new Request(new URL(normalized, requestUrl)));`,
     `      if (assetRes.ok) return await assetRes.text();`,
     `    }`,
+    `    const storage = (env as unknown as { STORAGE?: { get(k: string): Promise<{ text(): Promise<string> } | null> } }).STORAGE;`,
+    `    if (storage) {`,
+    `      const obj = await storage.get(normalized.replace(/^\\/+/, ""));`,
+    `      if (obj) return await obj.text();`,
+    `    }`,
     `    return false;`,
     `  } catch {`,
     `    return false;`,
     `  }`,
+    `}`,
+    `function sanitizeR2ObjectKey(rawPath: string): string {`,
+    `  return rawPath.replace(/\\\\/g, "/").replace(/^\\/+/, "").replace(/\\.\\.\\//g, "").replace(/^var\\/www\\//, "") || ("file-" + crypto.randomUUID());`,
+    `}`,
+    `async function phpFilePutContents(pathArg: string, content: string, env: Env): Promise<number | false> {`,
+    `  const storage = (env as unknown as { STORAGE?: { put(k: string, v: string): Promise<unknown> } }).STORAGE;`,
+    `  if (!storage) return false;`,
+    `  const key = sanitizeR2ObjectKey(pathArg);`,
+    `  await storage.put(key, content);`,
+    `  return content.length;`,
+    `}`,
+    `async function phpMoveUploadedFile(tmpName: string, targetPath: string, uploadedFiles: Record<string, any>, env: Env): Promise<boolean> {`,
+    `  const storage = (env as unknown as { STORAGE?: { put(k: string, v: ArrayBuffer, opts?: Record<string, unknown>): Promise<unknown> } }).STORAGE;`,
+    `  if (!storage) return false;`,
+    `  const entry = Object.values(uploadedFiles).find((f: any) => f && f.tmp_name === tmpName);`,
+    `  if (!entry || !entry._file) return false;`,
+    `  const key = sanitizeR2ObjectKey(targetPath);`,
+    `  await storage.put(key, await entry._file.arrayBuffer(), { httpMetadata: { contentType: entry.type || "application/octet-stream" } });`,
+    `  return true;`,
     `}`,
     ``,
     `function applyPhpHeader(headers: Headers, status: { code: number }, rawHeader: string): void {`,
@@ -1075,26 +1439,36 @@ export async function compilePhpAstToWorkersTs(params: {
     `  }`,
     `}`,
     ``,
-    `async function parsePostBody(request: Request): Promise<Record<string, any>> {`,
-    `  if (request.method === "GET" || request.method === "HEAD") return {};`,
+    `async function parsePostAndFiles(request: Request, rawBody: string, formRequest?: Request): Promise<{ post: Record<string, any>; files: Record<string, any> }> {`,
+    `  if (request.method === "GET" || request.method === "HEAD") return { post: {}, files: {} };`,
     `  const ct = (request.headers.get("content-type") ?? "").toLowerCase();`,
     `  try {`,
     `    if (ct.includes("application/json")) {`,
-    `      const parsed = await request.json();`,
-    `      return parsed && typeof parsed === "object" ? (parsed as Record<string, any>) : {};`,
+    `      const parsed = JSON.parse(rawBody || "null");`,
+    `      return { post: parsed && typeof parsed === "object" ? (parsed as Record<string, any>) : {}, files: {} };`,
     `    }`,
-    `    if (ct.includes("application/x-www-form-urlencoded") || ct.includes("multipart/form-data")) {`,
-    `      const fd = await request.formData();`,
-    `      const out: Record<string, any> = {};`,
+    `    if (ct.includes("multipart/form-data") && formRequest) {`,
+    `      const fd = await formRequest.formData();`,
+    `      const post: Record<string, any> = {};`,
+    `      const files: Record<string, any> = {};`,
     `      fd.forEach((value, key) => {`,
-    `        out[key] = typeof value === "string" ? value : value.name;`,
+    `        if (typeof value === "string") {`,
+    `          post[key] = value;`,
+    `        } else {`,
+    `          files[key] = { name: value.name, type: value.type, size: value.size, tmp_name: "upload://" + key, error: 0, _file: value };`,
+    `        }`,
     `      });`,
-    `      return out;`,
+    `      return { post, files };`,
+    `    }`,
+    `    if (ct.includes("application/x-www-form-urlencoded")) {`,
+    `      const post: Record<string, any> = {};`,
+    `      for (const [key, value] of new URLSearchParams(rawBody)) post[key] = value;`,
+    `      return { post, files: {} };`,
     `    }`,
     `  } catch {`,
-    `    return {};`,
+    `    return { post: {}, files: {} };`,
     `  }`,
-    `  return {};`,
+    `  return { post: {}, files: {} };`,
     `}`
   ];
 
@@ -1111,7 +1485,11 @@ export async function compilePhpAstToWorkersTs(params: {
     `): Promise<Response> {`,
     `  const url = new URL(request.url);`,
     `  const queryParams = url.searchParams;`,
-    `  const postParams = await parsePostBody(request);`,
+    `  const cookieMap = parseCookieHeader(request.headers.get("cookie") ?? "");`,
+    `  const formRequest = request.method === "GET" || request.method === "HEAD" ? undefined : request.clone();`,
+    `  const rawRequestBody = request.method === "GET" || request.method === "HEAD" ? "" : await request.text();`,
+    `  const { post: postParams, files: uploadedFiles } = await parsePostAndFiles(request, rawRequestBody, formRequest);`,
+    `  const sessionState: PhpSessionState = { id: "", started: false, dirty: false, destroyed: false, data: {} };`,
     `  const serverMeta: Record<string, string> = {`,
     `    REQUEST_METHOD: request.method.toUpperCase(),`,
     `    REQUEST_URI: url.pathname + url.search,`,
@@ -1122,14 +1500,15 @@ export async function compilePhpAstToWorkersTs(params: {
     `  const responseHeaders = new Headers({ "Content-Type": "text/html; charset=utf-8" });`,
     `  const statusHolder = { code: 200 };`,
     `  const outputChunks: string[] = [];`,
+    `  const finalizeResponse = async (): Promise<Response> => {`,
+    `    if (sessionState.started) await phpSessionCommit(env, sessionState, responseHeaders);`,
+    `    return new Response(outputChunks.join(""), { status: statusHolder.code, headers: responseHeaders });`,
+    `  };`,
     ...mainHoists,
     ``,
     ...mainLines,
     ``,
-    `  return new Response(outputChunks.join(""), {`,
-    `    status: statusHolder.code,`,
-    `    headers: responseHeaders`,
-    `  });`,
+    `  return await finalizeResponse();`,
     `}`
   );
 
@@ -1182,18 +1561,19 @@ export class PhpNativeAdapter implements FrameworkAdapter {
   public readonly name = "PHP Native";
   public readonly priority = "P1" as const;
   public readonly supportedFeatures = [
-    "$_GET -> URLSearchParams, $_POST -> Request.formData()/json(), $_SERVER -> Request metadata",
+    "$_GET -> URLSearchParams, $_POST -> form/JSON, php://input -> request.text(), $_SERVER -> Request metadata",
     "header() & http_response_code() -> Workers Response Headers & status",
-    "json_encode() / json_decode(), preg_match(), parse_url(), filter_var(), rtrim/trim(), htmlspecialchars(), rand(), exit()",
+    "Standard HTTP cURL (curl_init / curl_setopt_array / curl_exec / curl_getinfo) -> Web Standard fetch()",
+    "PDO MySQL/SQLite prepared statements -> Cloudflare D1 binding (env.DB)",
+    "session_start() & $_SESSION -> Cloudflare Workers KV (env.SESSION_KV) + HTTP-only cookies",
+    "$_FILES, move_uploaded_file(), file_put_contents() -> Cloudflare R2 binding (env.STORAGE)",
     "Read-only file_get_contents() -> Workers Static Assets (env.ASSETS.fetch) / Web fetch()",
-    "Apache .htaccess RewriteRule -> Workers router URL rewrites",
-    "Pure PHP functions, conditionals, foreach/for/while loops, short echo <?= ?> tags, and embedded HTML"
+    "Apache .htaccess RewriteRule -> Workers router URL rewrites"
   ];
   public readonly unsupportedFeatures = [
-    "Direct PDO / mysqli / pg_* TCP database drivers without D1 or Hyperdrive refactoring",
-    "File-backed $_SESSION without Cookie / KV / Durable Objects strategy",
-    "Mutable local disk writes (move_uploaded_file, file_put_contents, unlink) without Cloudflare R2",
-    "OS command execution (exec, shell_exec, system)"
+    "Direct mysqli / pg_* drivers without D1 or Hyperdrive refactoring",
+    "Complex OOP PHP class hierarchies and dynamic include/require graphs",
+    "OS command execution (exec, shell_exec, system, proc_open)"
   ];
 
   async detect(project: ProjectContext): Promise<DetectionResult> {
@@ -1280,7 +1660,7 @@ export class PhpNativeAdapter implements FrameworkAdapter {
             stage: "php-deterministic",
             level: "warn",
             filePath: file.relativePath,
-            message: `PHP file uses context-dependent constructs (${phpAnalysis.nonDeterministicReasons.join(
+            message: `PHP file uses unsupported constructs (${phpAnalysis.nonDeterministicReasons.join(
               "; "
             )}); emitting safe manual-migration stub and preserving original source`
           });
@@ -1307,6 +1687,27 @@ export class PhpNativeAdapter implements FrameworkAdapter {
             sourcePath: file.relativePath,
             envImportPath
           });
+          const bindingNotes: string[] = [];
+          if (phpAnalysis.constructs.some((c) => c.kind === "pdo")) {
+            bindingNotes.push(
+              "Uses Cloudflare D1 binding 'DB' — provision D1 database ID in wrangler.jsonc before deploy"
+            );
+          }
+          if (phpAnalysis.constructs.some((c) => c.kind === "session")) {
+            bindingNotes.push(
+              "Uses Cloudflare KV binding 'SESSION_KV' — provision KV namespace ID in wrangler.jsonc before deploy"
+            );
+          }
+          if (
+            phpAnalysis.constructs.some(
+              (c) => c.kind === "file_upload" || c.kind === "r2_write"
+            )
+          ) {
+            bindingNotes.push(
+              "Uses Cloudflare R2 binding 'STORAGE' — create R2 bucket via wrangler before deploy"
+            );
+          }
+
           logs.push({
             timestamp: new Date().toISOString(),
             stage: "php-deterministic",
@@ -1323,11 +1724,12 @@ export class PhpNativeAdapter implements FrameworkAdapter {
             ruleIds: [
               "php:ast-superglobals",
               "php:ast-headers-json",
-              "php:ast-readonly-assets",
+              "php:ast-curl-fetch",
+              "php:ast-bindings-d1-kv-r2",
               "php:ast-control-flow",
               "php:ast-embedded-html"
             ],
-            notes: [],
+            notes: bindingNotes,
             requiresManualReview: false
           });
         } catch (err) {

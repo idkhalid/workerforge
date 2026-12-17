@@ -540,6 +540,7 @@ export async function analyzeProject(project: ProjectContext): Promise<AnalysisR
           if (c.detail === "postgresql") detectedPostgresFiles.push(file.relativePath);
           else detectedMysqlFiles.push(file.relativePath);
 
+          const autoPdoD1 = c.kind === "pdo" && c.detail !== "postgresql";
           issues.push({
             id: nextIssueId(),
             filePath: file.relativePath,
@@ -547,14 +548,16 @@ export async function analyzeProject(project: ProjectContext): Promise<AnalysisR
             column: c.column,
             detectedFeature: `PHP database access (${c.identifier})`,
             classification: "requires_migration",
-            severity: "warning",
+            severity: autoPdoD1 ? "info" : "warning",
             category: "database",
-            explanation: `Direct PHP ${c.identifier} database calls cannot execute natively in V8 Workers isolates and require query & binding adaptation.`,
+            explanation: autoPdoD1
+              ? "PHP PDO prepared statements are compiled deterministically onto the Cloudflare D1 binding (env.DB); provision D1 and verify SQL dialect."
+              : `Direct PHP ${c.identifier} database calls cannot execute natively in V8 Workers isolates and require query & binding adaptation.`,
             suggestedSolution:
               c.detail === "postgresql"
                 ? "Configure Cloudflare Hyperdrive binding and refactor queries to TypeScript pg client."
-                : "Migrate schema to Cloudflare D1 (env.DB.prepare(...).bind(...).all()) or connect to existing MySQL via Hyperdrive.",
-            deterministicMigrationAvailable: false,
+                : "Provision Cloudflare D1 (`wrangler d1 create`), apply migrations/0001_*.sql, and set database_id in wrangler.jsonc.",
+            deterministicMigrationAvailable: autoPdoD1 && phpAst.deterministicConvertible,
             aiMigrationAvailable: true
           });
         } else if (c.kind === "session") {
@@ -570,16 +573,16 @@ export async function analyzeProject(project: ProjectContext): Promise<AnalysisR
             column: c.column,
             detectedFeature: `PHP session state (${c.identifier})`,
             classification: "requires_migration",
-            severity: "warning",
+            severity: "info",
             category: "session",
             explanation:
-              "PHP file-backed server sessions do not persist inside stateless Cloudflare Workers isolates.",
+              "PHP file-backed sessions are compiled deterministically onto Workers KV (env.SESSION_KV) with HTTP-only session cookies.",
             suggestedSolution:
-              "Adopt signed HTTP-only stateless cookies (Web Crypto HMAC/JWT), Workers KV session tokens, or Durable Objects.",
-            deterministicMigrationAvailable: false,
+              "Provision Workers KV (`wrangler kv namespace create SESSION_KV`) and set its ID in wrangler.jsonc.",
+            deterministicMigrationAvailable: phpAst.deterministicConvertible,
             aiMigrationAvailable: true
           });
-        } else if (c.kind === "file_upload") {
+        } else if (c.kind === "file_upload" || c.kind === "r2_write") {
           uploadLocations.push({
             filePath: file.relativePath,
             line: c.line,
@@ -590,15 +593,48 @@ export async function analyzeProject(project: ProjectContext): Promise<AnalysisR
             filePath: file.relativePath,
             line: c.line,
             column: c.column,
-            detectedFeature: `PHP multipart upload (${c.identifier})`,
+            detectedFeature:
+              c.kind === "r2_write"
+                ? `PHP file write (${c.identifier}) -> Cloudflare R2`
+                : `PHP multipart upload (${c.identifier}) -> Cloudflare R2`,
             classification: "requires_migration",
-            severity: "warning",
+            severity: "info",
             category: "storage",
             explanation:
-              "Local disk upload targets (move_uploaded_file / $_FILES tmp_name) are unavailable in Cloudflare Workers.",
+              "Local disk uploads/writes are compiled deterministically onto the Cloudflare R2 bucket binding (env.STORAGE.put()).",
             suggestedSolution:
-              "Parse multipart uploads with await request.formData() and stream File objects into a Cloudflare R2 bucket (env.STORAGE.put()).",
-            deterministicMigrationAvailable: false,
+              "Provision the R2 bucket (`wrangler r2 bucket create ...`) before production deploy.",
+            deterministicMigrationAvailable: phpAst.deterministicConvertible,
+            aiMigrationAvailable: true
+          });
+        } else if (c.kind === "raw_request_body") {
+          issues.push({
+            id: nextIssueId(),
+            filePath: file.relativePath,
+            line: c.line,
+            column: c.column,
+            detectedFeature: "PHP raw request stream (php://input)",
+            classification: "requires_migration",
+            severity: "info",
+            category: "runtime",
+            explanation: "Mapped deterministically to cached Web Standard `await request.text()`.",
+            suggestedSolution: "No manual changes required.",
+            deterministicMigrationAvailable: phpAst.deterministicConvertible,
+            aiMigrationAvailable: true
+          });
+        } else if (c.kind === "http_outbound") {
+          issues.push({
+            id: nextIssueId(),
+            filePath: file.relativePath,
+            line: c.line,
+            column: c.column,
+            detectedFeature: `PHP cURL HTTP client (${c.identifier})`,
+            classification: "requires_migration",
+            severity: "info",
+            category: "runtime",
+            explanation: "Standard HTTP cURL calls are compiled deterministically to Web Standard `fetch()`.",
+            suggestedSolution: "Ensure outbound API tokens are configured via `wrangler secret put`.",
+            deterministicMigrationAvailable: phpAst.deterministicConvertible,
             aiMigrationAvailable: true
           });
         } else if (c.kind === "readonly_file") {

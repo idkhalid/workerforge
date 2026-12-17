@@ -182,7 +182,7 @@ describe("Phase 3 — AST Parsers, Compatibility Analyzer & Migration Planner", 
     expect(phpDbDetPlan.bindings.d1Databases).toHaveLength(1);
     expect(
       phpDbDetPlan.tasks.find((t) => t.sourceFile === "products.php")?.strategy
-    ).toBe("manual_review");
+    ).toBe("deterministic");
 
     const phpDbAiCtx = {
       ...phpDbDetCtx,

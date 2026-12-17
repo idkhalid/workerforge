@@ -223,32 +223,10 @@ export async function createMigrationPlan(
         .replace(/[^a-zA-Z0-9/_-]/g, "_");
       const targetHandlerFile = `src/handlers/${handlerSlug}.ts`;
 
-      if (phpAst.deterministicConvertible && !hasUnsupported) {
-        tasks.push({
-          id: nextTaskId(),
-          title: `Deterministically convert PHP endpoint ${file.relativePath}`,
-          sourceFile: file.relativePath,
-          targetFile: targetHandlerFile,
-          strategy: "deterministic",
-          description:
-            "Convert PHP AST ($_GET, $_POST, $_SERVER, header, json_encode, functions, control flow, embedded HTML) into a TypeScript Workers handler.",
-          adapterId: project.primaryFramework,
-          relatedIssueIds: fileIssues.map((i) => i.id)
-        });
-      } else if (aiRequested && fileIssues.some((i) => i.aiMigrationAvailable) && !hasUnsupported) {
-        tasks.push({
-          id: nextTaskId(),
-          title: `AI-assisted semantic migration for ${file.relativePath}`,
-          sourceFile: file.relativePath,
-          targetFile: targetHandlerFile,
-          strategy: "ai_semantic",
-          description: `Semantic PHP-to-Workers migration (${phpAst.nonDeterministicReasons.join("; ")})`,
-          adapterId: project.primaryFramework,
-          relatedIssueIds: fileIssues.map((i) => i.id)
-        });
-      } else if (
+      if (
         aiRequested &&
-        hasUnsupported &&
+        (phpAst.aiRefinementRecommended || !phpAst.deterministicConvertible) &&
+        fileIssues.some((i) => i.aiMigrationAvailable) &&
         fileIssues.every((i) => i.classification !== "unsupported" || i.aiMigrationAvailable)
       ) {
         tasks.push({
@@ -257,7 +235,22 @@ export async function createMigrationPlan(
           sourceFile: file.relativePath,
           targetFile: targetHandlerFile,
           strategy: "ai_semantic",
-          description: `Semantic migration replacing local filesystem/PHP constructs with Workers bindings`,
+          description: `Semantic PHP-to-Workers migration (${
+            phpAst.nonDeterministicReasons.join("; ") ||
+            "idiomatic Cloudflare D1 / KV / R2 refinement"
+          })`,
+          adapterId: project.primaryFramework,
+          relatedIssueIds: fileIssues.map((i) => i.id)
+        });
+      } else if (phpAst.deterministicConvertible && !hasUnsupported) {
+        tasks.push({
+          id: nextTaskId(),
+          title: `Deterministically convert PHP endpoint ${file.relativePath}`,
+          sourceFile: file.relativePath,
+          targetFile: targetHandlerFile,
+          strategy: "deterministic",
+          description:
+            "Convert PHP AST ($_GET, $_POST, php://input, cURL, PDO->D1, $_SESSION->KV, $_FILES->R2, functions, control flow, embedded HTML) into a TypeScript Workers handler.",
           adapterId: project.primaryFramework,
           relatedIssueIds: fileIssues.map((i) => i.id)
         });
